@@ -1,0 +1,2292 @@
+/* ============================================================================
+   ENGLISH CLUB HUB — Backend REST API (Google Apps Script)
+   SMA PGRI 43 Singaparna · Fase 1 (MVP)
+
+   Arsitektur : frontend statis (GitHub Pages) → fetch() → doGet/doPost → JSON
+   Database   : Google Sheets (satu spreadsheet, satu sheet per tabel)
+   Berkas     : Google Drive (folder privat, disajikan lewat API dengan cek akses)
+   Rahasia    : Script Properties SAJA (secret sesi, hash kata sandi)
+
+   PEMASANGAN SINGKAT
+   1. Tempel seluruh berkas ini ke editor Apps Script → Simpan.
+   2. Pilih fungsi setupAplikasi → Jalankan (boleh diulang, aman).
+   3. Catat kata sandi admin pertama di Log Eksekusi (hanya tampil sekali).
+   4. Deploy → Penerapan baru → Aplikasi web → Jalankan sebagai: Saya,
+      Akses: Siapa saja → salin URL /exec ke js/config.js di frontend.
+   ========================================================================== */
+
+const APP_VERSION = '1.1.0';
+const TZ = 'Asia/Jakarta';
+const SESI_JAM = 12;          // sesi biasa
+const SESI_INGAT_HARI = 14;   // bila "Ingat saya" dicentang
+const HASH_ITER = 200;        // iterasi HMAC untuk hash kata sandi
+const SKILLS = ['Speaking', 'Listening', 'Reading', 'Writing', 'Vocabulary', 'Grammar'];
+const MATERI_KATEGORI = SKILLS.concat(['Pronunciation', 'Idiom']);
+const ROLES = ['admin', 'mentor', 'student'];
+const ALL = ROLES, STAFF = ['admin', 'mentor'], ADMIN = ['admin'], STUDENT = ['student'];
+
+/* ---------------------------------------------------------------------------
+   1. SCRIPT PROPERTIES — satu pintu (gas-rahasia-script-properties)
+   ------------------------------------------------------------------------ */
+const PROPS = PropertiesService.getScriptProperties();
+let _PROP_MEMO = null;
+function prop_(key, def) {
+  if (!_PROP_MEMO) _PROP_MEMO = PROPS.getProperties();
+  const v = _PROP_MEMO[key];
+  return v === undefined || v === null || v === '' ? (def === undefined ? '' : def) : v;
+}
+function setProp_(key, val) { PROPS.setProperty(key, String(val)); if (_PROP_MEMO) _PROP_MEMO[key] = String(val); }
+function setProps_(obj) { PROPS.setProperties(obj); if (_PROP_MEMO) Object.keys(obj).forEach(function (k) { _PROP_MEMO[k] = String(obj[k]); }); }
+function delProp_(key) { PROPS.deleteProperty(key); if (_PROP_MEMO) delete _PROP_MEMO[key]; }
+
+/* ---------------------------------------------------------------------------
+   2. SKEMA TABEL  (tipe: s=teks, n=angka, b=boolean, d=tanggal)
+   ------------------------------------------------------------------------ */
+const SCHEMA = {
+  Users:         'id,username,name,role,class,grade,wa,status,xp:n,level:n,streak:n,last_active:n,must_change:b,show_photo:b,show_class:b,mascot_on:b,reduce_motion:b,created_at:d,last_login:d',
+  Settings:      'key,value',
+  Materials:     'id,title,skill,difficulty,type,summary,body,url,file_id,file_name,file_mime,file_size:n,in_library:b,status,xp:n,sort:n,created_by,created_at:d,updated_at:d',
+  Progress:      'id,user_id,ref,kind,at:d',
+  Challenges:    'id,type,title,description,instructions,skill,difficulty,start_at:d,deadline:d,xp:n,sub_type,quiz_id,rubric,status,created_by,created_at:d,updated_at:d',
+  Submissions:   'id,challenge_id,user_id,attempt:n,file_id,file_name,file_mime,file_size:n,link,text,note,consent:b,status,score:n,rubric_scores,feedback,xp:n,reviewed_by,reviewed_at:d,submitted_at:d',
+  Questions:     'id,text,options,answer:n,category,difficulty,explain,created_by,created_at:d',
+  Quizzes:       'id,title,category,description,time_limit:n,attempts:n,xp:n,question_ids,status,created_by,created_at:d,updated_at:d',
+  Attempts:      'id,quiz_id,user_id,started_at:d,finished_at:d,duration:n,correct:n,total:n,score:n,answers,xp:n,late:b',
+  XPLog:         'id,user_id,amount:n,source,ref,reason,by,at:d',
+  Badges:        'id,name,description,icon,tone,criteria,value:n,skill,active:b,sort:n',
+  UserBadges:    'id,user_id,badge_id,note,by,at:d',
+  Levels:        'level:n,name,xp:n',
+  Rules:         'key,label,xp:n,active:b',
+  Announcements: 'id,title,body,type,event_at:d,location,public:b,status,created_by,created_at:d',
+  Notifications: 'id,user_id,type,title,body,link,read:b,at:d',
+  Vocab:         'id,word,phonetic,pos,meaning,example',
+  Avatars:       'id,photo',
+  Audit:         'at:d,actor,role,action,entity,detail',
+  AppConfig:     'key,value,keterangan'
+};
+const COLS = {};
+Object.keys(SCHEMA).forEach(function (t) {
+  COLS[t] = SCHEMA[t].split(',').map(function (c) { const p = c.split(':'); return { k: p[0], t: p[1] || 's' }; });
+});
+// Tabel besar yang tidak di-cache utuh (dibaca dari ekor sheet)
+const TAIL_ONLY = { XPLog: 1, Notifications: 1, Audit: 1 };
+
+/* ---------------------------------------------------------------------------
+   3. RESPONS & ENTRY POINT
+   ------------------------------------------------------------------------ */
+function ok_(data, message) { return { success: true, data: data === undefined ? null : data, message: message || '' }; }
+function fail_(message, extra) { const r = { success: false, message: message || 'Terjadi kesalahan.' }; if (extra) Object.keys(extra).forEach(function (k) { r[k] = extra[k]; }); return r; }
+function jsonOut_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+function pesanError_(e) { const m = String((e && e.message) || e || ''); console.log(m); return m || 'Terjadi kesalahan di server.'; }
+
+function doGet(e) {
+  const t0 = Date.now(), p = (e && e.parameter) || {};
+  let res;
+  try {
+    if (p.w) { warmCaches_(p.w === 'admin' ? 'admin' : 'pub'); res = ok_({ warm: true }); }
+    else if (!p.action || p.action === 'pub.home') res = dispatch_('pub.home', {}, null, false);
+    else if (p.action === 'ping') res = ok_({ pong: true, at: Date.now() });
+    else res = fail_('Gunakan metode POST untuk aksi ini.');
+  } catch (err) { res = fail_(pesanError_(err)); }
+  res.ms = Date.now() - t0; res.v = APP_VERSION;
+  return jsonOut_(res);
+}
+
+function doPost(e) {
+  const t0 = Date.now();
+  let res, action = '';
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    action = String(body.action || '');
+    res = dispatch_(action, body.data || {}, body.token || '', false);
+  } catch (err) { res = fail_(pesanError_(err)); }
+  res.ms = Date.now() - t0; res.v = APP_VERSION;
+  if (res.ms > 5000) console.warn('LAMBAT ' + action + ' ' + res.ms + ' ms');
+  return jsonOut_(res);
+}
+
+const R = {};
+function route_(name, roles, fn, opt) { R[name] = { fn: fn, roles: roles, write: !!(opt && opt.write), mc: !!(opt && opt.mc) }; }
+
+function dispatch_(action, data, token, inBatch) {
+  const r = R[action];
+  if (!r) return fail_('Aksi tidak dikenal: ' + action);
+  if (inBatch && r.write) return fail_('Aksi tulis tidak bisa digabung dalam batch.');
+  const ctx = { action: action, token: token };
+  if (r.roles) {
+    const s = sesi_(token);
+    if (!s.ok) return fail_(s.msg, { code: 'AUTH' });
+    if (r.roles.indexOf(s.user.role) === -1) return fail_('Anda tidak punya akses ke fitur ini.', { code: 'FORBIDDEN' });
+    if (s.user.must_change && !r.mc) return fail_('Silakan ganti kata sandi awal Anda terlebih dahulu.', { code: 'MUST_CHANGE' });
+    ctx.user = s.user; ctx.sesi = s.p;
+  }
+  try { return r.fn(ctx, data || {}); }
+  catch (err) { return fail_(pesanError_(err)); }
+}
+
+/* Batch: maks. 10 aksi BACA dalam satu eksekusi (gas-scale-turbo) */
+route_('batch', null, function (ctx, d) {
+  const calls = Array.isArray(d.calls) ? d.calls.slice(0, 10) : [];
+  return ok_(calls.map(function (c) { return dispatch_(String(c.action || ''), c.data || {}, ctx.token, true); }));
+});
+
+/* ---------------------------------------------------------------------------
+   4. KEAMANAN — acak kuat, hash, perbandingan aman, token HMAC
+   ------------------------------------------------------------------------ */
+function acak_(n, huruf) {
+  huruf = huruf || 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  let s = '';
+  while (s.length < n) {
+    Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, Utilities.getUuid())
+      .forEach(function (b) { if (s.length < n) s += huruf[(b & 0xff) % huruf.length]; });
+  }
+  return s;
+}
+function sandiAcak_(n) {
+  const s = acak_(n || 10, 'abcdefghjkmnpqrstuvwxyz23456789');
+  return /\d/.test(s) && /[a-z]/.test(s) ? s : sandiAcak_(n);
+}
+function hashPass_(pass, salt) {
+  let h = String(pass);
+  for (let i = 0; i < HASH_ITER; i++) h = Utilities.base64Encode(Utilities.computeHmacSha256Signature(h + salt, salt));
+  return h;
+}
+function samaAman_(a, b) {
+  a = String(a); b = String(b);
+  if (a.length !== b.length) return false;
+  let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+function samarkan_(v) { v = String(v || ''); return !v ? '' : v.length <= 8 ? '••••••' : v.slice(0, 4) + '••••••' + v.slice(-3); }
+
+// Kata sandi pengguna: Script Properties PW_<userId> = salt$hash  (tidak pernah di Sheets)
+function setSandi_(userId, pass) { const salt = Utilities.getUuid(); setProp_('PW_' + userId, salt + '$' + hashPass_(pass, salt)); }
+function cekSandi_(userId, pass) {
+  const v = prop_('PW_' + userId); if (!v) return false;
+  const i = v.indexOf('$');
+  return samaAman_(hashPass_(pass, v.slice(0, i)), v.slice(i + 1));
+}
+function kekuatanSandi_(p) {
+  p = String(p || '');
+  if (p.length < 8) return 'Kata sandi minimal 8 karakter.';
+  if (!/[A-Za-z]/.test(p) || !/\d/.test(p)) return 'Kata sandi harus memuat huruf dan angka.';
+  return '';
+}
+
+function secret_() {
+  let s = prop_('SESSION_SECRET');
+  if (!s) { s = acak_(64); setProp_('SESSION_SECRET', s); }
+  return s;
+}
+function hmac_(s) { return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(s, secret_())).replace(/=+$/, ''); }
+function b64u_(o) { return Utilities.base64EncodeWebSafe(JSON.stringify(o)).replace(/=+$/, ''); }
+function unb64u_(b) { while (b.length % 4) b += '='; return JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(b)).getDataAsString()); }
+function signToken_(p) { const body = b64u_(p); return body + '.' + hmac_(body); }
+function readToken_(t) {
+  try {
+    const parts = String(t || '').split('.');
+    if (parts.length !== 2 || !samaAman_(hmac_(parts[0]), parts[1])) return null;
+    return { p: unb64u_(parts[0]), sig: parts[1] };
+  } catch (e) { return null; }
+}
+function buatSesi_(u, ingat) {
+  const now = Date.now();
+  return signToken_({ u: u.id, r: u.role, i: now, x: now + (ingat ? SESI_INGAT_HARI * 864e5 : SESI_JAM * 3600e3) });
+}
+function sesi_(token) {
+  if (!token) return { ok: false, msg: 'Silakan masuk terlebih dahulu.' };
+  const t = readToken_(token);
+  if (!t || !t.p.x) return { ok: false, msg: 'Sesi tidak valid. Silakan masuk lagi.' };
+  if (t.p.x < Date.now()) return { ok: false, msg: 'Sesi berakhir. Silakan masuk lagi.' };
+  const c = CacheService.getScriptCache();
+  if (c.get('rvt_' + t.sig)) return { ok: false, msg: 'Anda sudah keluar. Silakan masuk lagi.' };
+  const rev = Number(c.get('rev_' + t.p.u) || prop_('REV_' + t.p.u) || 0);
+  if (t.p.i < rev) return { ok: false, msg: 'Sesi dicabut. Silakan masuk lagi.' };
+  const u = userById_(t.p.u);
+  if (!u) return { ok: false, msg: 'Akun tidak ditemukan.' };
+  if (u.status !== 'active') return { ok: false, msg: 'Akun Anda nonaktif. Hubungi Admin.' };
+  if (u.role !== t.p.r) return { ok: false, msg: 'Peran akun berubah. Silakan masuk lagi.' };
+  return { ok: true, user: u, p: t.p, sig: t.sig };
+}
+function revokeAll_(userId) {
+  const t = String(Date.now());
+  setProp_('REV_' + userId, t);
+  CacheService.getScriptCache().put('rev_' + userId, t, 21600);
+}
+
+const POLA_RAHASIA = /(token|password|passwd|sandi|secret|rahasia|credential|kredensial|api[_-]?key|apikey|hash|salt|authorization|otp|pin|b64|photo|logo)/i;
+function redaksi_(o, d) {
+  d = d || 0;
+  if (o === null || typeof o !== 'object' || d > 4) return o;
+  if (Array.isArray(o)) return o.slice(0, 20).map(function (x) { return redaksi_(x, d + 1); });
+  const out = {};
+  Object.keys(o).forEach(function (k) { out[k] = POLA_RAHASIA.test(k) ? '[DISAMARKAN]' : redaksi_(o[k], d + 1); });
+  return out;
+}
+function ringkas_(d) { try { const s = typeof d === 'string' ? d : JSON.stringify(redaksi_(d || {})); return s.length > 300 ? s.slice(0, 297) + '…' : s; } catch (e) { return ''; } }
+
+/* ---------------------------------------------------------------------------
+   5. CACHE — CacheX berpotongan + versi per lingkup (gas-scale-turbo)
+   ------------------------------------------------------------------------ */
+const CacheX = {
+  SZ: 45000,   // aman untuk batas 100 KB/nilai walau teks berisi karakter multibyte
+  c: function () { return CacheService.getScriptCache(); },
+  parse_: function (key, head, extra) {
+    if (head == null) return undefined;
+    if (head.indexOf('__chunks:') !== 0) { try { return JSON.parse(head); } catch (e) { return undefined; } }
+    const n = +head.slice(9); let s = '';
+    for (let i = 0; i < n; i++) { const part = extra[key + '#' + i]; if (part == null) return undefined; s += part; }
+    try { return JSON.parse(s); } catch (e) { return undefined; }
+  },
+  get: function (key) { return this.getMany([key])[key]; },
+  getMany: function (keys) {
+    const out = {}; if (!keys.length) return out;
+    try {
+      const c = this.c(), heads = c.getAll(keys), more = [];
+      keys.forEach(function (k) { const h = heads[k]; if (h && h.indexOf('__chunks:') === 0) { for (let i = 0; i < +h.slice(9); i++) more.push(k + '#' + i); } });
+      const extra = more.length ? c.getAll(more) : {};
+      const self = this;
+      keys.forEach(function (k) { const v = self.parse_(k, heads[k], extra); if (v !== undefined) out[k] = v; });
+    } catch (e) { /* cache tidak tersedia → baca dari sheet */ }
+    return out;
+  },
+  put: function (key, val, ttl) {
+    try {
+      const s = JSON.stringify(val), c = this.c();
+      if (s.length <= this.SZ) { c.put(key, s, ttl); return true; }
+      const n = Math.ceil(s.length / this.SZ); if (n > 40) return false;
+      const m = {}; for (let i = 0; i < n; i++) m[key + '#' + i] = s.substr(i * this.SZ, this.SZ);
+      c.putAll(m, ttl); c.put(key, '__chunks:' + n, ttl);
+      return true;
+    } catch (e) { return false; }
+  },
+  del: function (key) { try { this.c().remove(key); } catch (e) { } }
+};
+
+function vers_(scopes) {
+  const c = CacheService.getScriptCache(), keys = scopes.map(function (s) { return 'ver_' + s; });
+  const got = c.getAll(keys), add = {}, out = {};
+  scopes.forEach(function (s, i) {
+    let v = got[keys[i]];
+    if (!v) { v = Date.now().toString(36) + Math.floor(Math.random() * 1e4); add[keys[i]] = v; }
+    out[s] = v;
+  });
+  if (Object.keys(add).length) c.putAll(add, 21600);
+  return out;
+}
+function bump_(scopes) {
+  const m = {};
+  [].concat(scopes).forEach(function (s) { m['ver_' + s] = Date.now().toString(36) + Math.floor(Math.random() * 1e6); });
+  CacheService.getScriptCache().putAll(m, 21600);
+}
+
+/* ---------------------------------------------------------------------------
+   6. LAPISAN DATA
+   ------------------------------------------------------------------------ */
+let _SS = null;
+function ss_() {
+  if (!_SS) {
+    const id = prop_('SPREADSHEET_ID');
+    if (!id) throw new Error('Aplikasi belum dipasang. Jalankan setupAplikasi() di editor Apps Script.');
+    _SS = SpreadsheetApp.openById(id);
+  }
+  return _SS;
+}
+function sh_(t) { const s = ss_().getSheetByName(t); if (!s) throw new Error('Sheet "' + t + '" tidak ditemukan. Jalankan setupAplikasi().'); return s; }
+
+function fromCell_(c, v) {
+  switch (c.t) {
+    case 'n': return v === '' || v === null ? 0 : (Number(v) || 0);
+    case 'b': return v === true || v === 'TRUE' || v === 'true' || v === 1 || v === '1';
+    case 'd': return v instanceof Date ? v.getTime() : (v ? (Number(v) || Date.parse(v) || 0) : 0);
+    default:  return v === null || v === undefined ? '' : (v instanceof Date ? v.toISOString() : String(v));
+  }
+}
+function toCell_(c, v) {
+  switch (c.t) {
+    case 'n': return Number(v) || 0;
+    case 'b': return !!v;
+    case 'd': return v ? new Date(Number(v)) : '';
+    default:  return v === null || v === undefined ? '' : String(v);
+  }
+}
+function rowToObj_(t, row) { const o = {}; COLS[t].forEach(function (c, i) { o[c.k] = fromCell_(c, row[i]); }); return o; }
+
+function readSheet_(t) {
+  const sh = sh_(t), n = sh.getLastRow(), w = COLS[t].length;
+  if (n < 2) return [];
+  return sh.getRange(2, 1, n - 1, w).getValues().filter(function (r) { return r.join('') !== ''; })
+    .map(function (r) { return COLS[t].map(function (c, i) { return fromCell_(c, r[i]); }); });
+}
+function toObjs_(t, arr) { const cols = COLS[t]; return arr.map(function (r) { const o = {}; cols.forEach(function (c, i) { o[c.k] = r[i]; }); return o; }); }
+
+const _ROWS = {}, _DIRTY = {};
+/** Muat beberapa tabel sekaligus (2 panggilan cache untuk semuanya). */
+function need_(tables) {
+  const miss = tables.filter(function (t) { return !_ROWS[t]; });
+  if (!miss.length) return;
+  const fresh = miss.filter(function (t) { return _DIRTY[t]; });
+  const cached = miss.filter(function (t) { return !_DIRTY[t]; });
+  if (fresh.length) { SpreadsheetApp.flush(); fresh.forEach(function (t) { _ROWS[t] = toObjs_(t, readSheet_(t)); }); }
+  if (!cached.length) return;
+  const v = vers_(cached.map(function (t) { return 't_' + t; }));
+  const keys = cached.map(function (t) { return 'T_' + t + '_' + v['t_' + t]; });
+  const got = CacheX.getMany(keys);
+  cached.forEach(function (t, i) {
+    let arr = got[keys[i]];
+    if (!arr) { arr = readSheet_(t); CacheX.put(keys[i], arr, 1800); }
+    _ROWS[t] = toObjs_(t, arr);
+  });
+}
+function rows_(t) { if (TAIL_ONLY[t]) throw new Error('Gunakan tail_ untuk ' + t); need_([t]); return _ROWS[t]; }
+function byId_(t, id) { const a = rows_(t); for (let i = 0; i < a.length; i++) if (String(a[i].id) === String(id)) return a[i]; return null; }
+function userById_(id) { return byId_('Users', id); }
+function photoOf_(id) { const a = byId_('Avatars', id); return a ? a.photo : ''; }
+
+/** Baca n baris terakhir sebuah tabel besar. */
+function tail_(t, n) {
+  if (_DIRTY[t]) SpreadsheetApp.flush();
+  const sh = sh_(t), last = sh.getLastRow(), w = COLS[t].length;
+  if (last < 2) return [];
+  const start = Math.max(2, last - n + 1);
+  return sh.getRange(start, 1, last - start + 1, w).getValues().map(function (r) { return rowToObj_(t, r); });
+}
+
+/* Kunci skrip: pendek, tidak reentrant, versi cache dinaikkan setelah flush */
+let _LOCK_DEPTH = 0;
+function withLock_(fn) {
+  if (_LOCK_DEPTH > 0) return fn();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) throw new Error('Server sedang sibuk. Coba lagi beberapa detik lagi.');
+  _LOCK_DEPTH++;
+  try { return fn(); }
+  finally {
+    _LOCK_DEPTH--;
+    try {
+      SpreadsheetApp.flush();
+      const dirty = Object.keys(_DIRTY).filter(function (t) { return _DIRTY[t] === 1; });
+      if (dirty.length) { bump_(dirty.map(function (t) { return 't_' + t; }).concat(['adm'])); dirty.forEach(function (t) { delete _DIRTY[t]; delete _ROWS[t]; }); }
+    } finally { lock.releaseLock(); }
+  }
+}
+function touch_(t) { _DIRTY[t] = 1; delete _ROWS[t]; }
+
+function insert_(t, objs) {
+  const arr = [].concat(objs).filter(Boolean);
+  if (!arr.length) return arr;
+  const cols = COLS[t], sh = sh_(t);
+  const vals = arr.map(function (o) { return cols.map(function (c) { return toCell_(c, o[c.k]); }); });
+  sh.getRange(sh.getLastRow() + 1, 1, vals.length, cols.length).setValues(vals);
+  touch_(t);
+  return arr;
+}
+/** Perbarui satu baris berdasarkan id. patch boleh fungsi(cur) → objek perubahan. */
+function update_(t, id, patch) {
+  const sh = sh_(t), cols = COLS[t], n = sh.getLastRow();
+  if (n < 2) return null;
+  const ids = sh.getRange(2, 1, n - 1, 1).getValues();
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]) !== String(id)) continue;
+    const rng = sh.getRange(i + 2, 1, 1, cols.length);
+    const cur = rowToObj_(t, rng.getValues()[0]);
+    const p = typeof patch === 'function' ? patch(cur) : patch;
+    if (!p) return cur;
+    Object.keys(p).forEach(function (k) { cur[k] = p[k]; });
+    rng.setValues([cols.map(function (c) { return toCell_(c, cur[c.k]); })]);
+    touch_(t);
+    return cur;
+  }
+  return null;
+}
+/** Perbarui banyak baris (map id → patch) dengan satu tulis blok. */
+function updateMany_(t, patches) {
+  const ids = Object.keys(patches); if (!ids.length) return 0;
+  const sh = sh_(t), cols = COLS[t], n = sh.getLastRow();
+  if (n < 2) return 0;
+  const vals = sh.getRange(2, 1, n - 1, cols.length).getValues();
+  let lo = Infinity, hi = -1, count = 0;
+  vals.forEach(function (r, i) {
+    const p = patches[String(r[0])]; if (!p) return;
+    const o = rowToObj_(t, r); Object.keys(p).forEach(function (k) { o[k] = p[k]; });
+    vals[i] = cols.map(function (c) { return toCell_(c, o[c.k]); });
+    lo = Math.min(lo, i); hi = Math.max(hi, i); count++;
+  });
+  if (count) { sh.getRange(lo + 2, 1, hi - lo + 1, cols.length).setValues(vals.slice(lo, hi + 1)); touch_(t); }
+  return count;
+}
+function remove_(t, id) {
+  const sh = sh_(t), n = sh.getLastRow();
+  if (n < 2) return false;
+  const ids = sh.getRange(2, 1, n - 1, 1).getValues();
+  for (let i = ids.length - 1; i >= 0; i--) if (String(ids[i][0]) === String(id)) { sh.deleteRow(i + 2); touch_(t); return true; }
+  return false;
+}
+function replaceAll_(t, objs) {
+  const sh = sh_(t), cols = COLS[t], n = sh.getLastRow();
+  if (n > 1) sh.getRange(2, 1, n - 1, cols.length).clearContent();
+  if (objs.length) sh.getRange(2, 1, objs.length, cols.length).setValues(objs.map(function (o) { return cols.map(function (c) { return toCell_(c, o[c.k]); }); }));
+  touch_(t);
+}
+
+/* ---------------------------------------------------------------------------
+   7. UTILITAS
+   ------------------------------------------------------------------------ */
+function nid_(p) { return p + Date.now().toString(36).toUpperCase() + acak_(4, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'); }
+function ymd_(d) { return Number(Utilities.formatDate(d || new Date(), TZ, 'yyyyMMdd')); }
+function ymdShift_(days) { return ymd_(new Date(Date.now() + days * 864e5)); }
+function str_(v, max) { v = v === null || v === undefined ? '' : String(v).trim(); return max ? v.slice(0, max) : v; }
+function int_(v, lo, hi, def) { let n = Math.round(Number(v)); if (!isFinite(n)) n = def === undefined ? 0 : def; if (lo !== undefined) n = Math.max(lo, n); if (hi !== undefined) n = Math.min(hi, n); return n; }
+function json_(s, def) { try { return s ? JSON.parse(s) : def; } catch (e) { return def; } }
+function url_(v) { v = str_(v, 800); if (!v) return ''; if (!/^https:\/\//i.test(v)) throw new Error('Tautan harus diawali https://'); return v; }
+function waOf_(v) {
+  let s = String(v === null || v === undefined ? '' : v).replace(/[^\d+]/g, '');
+  if (!s) return '';
+  if (s.indexOf('+62') === 0) s = '0' + s.slice(3);
+  else if (s.indexOf('62') === 0) s = '0' + s.slice(2);
+  else if (s.charAt(0) === '8') s = '0' + s;
+  return s.slice(0, 16);
+}
+function slug_(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 24); }
+function audit_(ctx, action, entity, detail) {
+  try {
+    const u = (ctx && ctx.user) || {};
+    sh_('Audit').appendRow([new Date(), u.username || (ctx && ctx.actor) || '-', u.role || '-', action, str_(entity, 120), ringkas_(detail)]);
+  } catch (e) { console.warn('audit gagal: ' + e.message); }
+}
+/* ---------------------------------------------------------------------------
+   8. PENGATURAN (Kelas C — boleh diubah Admin dari dashboard)
+   ------------------------------------------------------------------------ */
+const DEFAULT_SETTINGS = {
+  app_name: 'English Club Hub',
+  school_name: 'SMA PGRI 43 Singaparna',
+  tagline: 'Learn. Play. Challenge. Achieve.',
+  philosophy: 'Will. Work. Win.',
+  academic_year: '2026/2027',
+  logo: '', logo_thumb: '',
+  color_primary: '#2F5BFF', color_gamify: '#8B5CF6', color_gold: '#F5B93A', color_navy: '#0A1633', color_bg: '#F6F9FF',
+  mascot_enabled: 'true',
+  max_upload_mb: '10',
+  allowed_ext: 'mp3,m4a,wav,mp4,webm,pdf,docx,pptx,jpg,jpeg,png,webp',
+  about: 'English Club SMA PGRI 43 Singaparna adalah ekstrakurikuler bagi siswa yang ingin berani dan lancar berbahasa Inggris melalui latihan rutin, permainan, dan kompetisi yang sehat.',
+  vision: 'Menjadi komunitas belajar bahasa Inggris yang membentuk siswa percaya diri, kreatif, dan siap bersaing.',
+  mission: 'Melatih keterampilan speaking, listening, reading, dan writing secara rutin\nMembiasakan belajar mandiri lewat tantangan harian dan mingguan\nMengikutsertakan anggota dalam lomba dan kegiatan berbahasa Inggris',
+  activities: 'Speaking Practice | Setiap pertemuan | Latihan berbicara, presentasi singkat, dan diskusi.\nDebate Club | Mingguan | Latihan debat dengan format parlemen.\nQuiz Arena | Kapan saja | Kuis kosakata dan grammar dengan XP.\nStorytelling | Bulanan | Bercerita dan bermain peran dalam bahasa Inggris.',
+  achievements: '',
+  join_steps: 'Daftar ke pembina English Club di sekolah\nIkuti pertemuan perkenalan\nTerima username dan kata sandi dari Admin, lalu masuk ke aplikasi',
+  advisor_name: '', advisor_contact: '', meeting_info: '',
+  // media halaman utama (hanya dikirim lewat pub.home, tidak ikut payload login)
+  advisor_photo: '', hero_slides: '', profile_video: '', video_caption: ''
+};
+const SETTING_PUBLIK = ['app_name', 'school_name', 'tagline', 'philosophy', 'academic_year', 'logo', 'logo_thumb', 'color_primary', 'color_gamify',
+  'color_gold', 'color_navy', 'color_bg', 'mascot_enabled', 'max_upload_mb', 'allowed_ext', 'about', 'vision', 'mission',
+  'activities', 'achievements', 'join_steps', 'advisor_name', 'advisor_contact', 'meeting_info'];
+
+function settings_() {
+  const s = {}; Object.keys(DEFAULT_SETTINGS).forEach(function (k) { s[k] = DEFAULT_SETTINGS[k]; });
+  rows_('Settings').forEach(function (r) { if (r.key && r.key in DEFAULT_SETTINGS) s[r.key] = r.value; });
+  return s;
+}
+function publicSettings_() { const s = settings_(), o = {}; SETTING_PUBLIK.forEach(function (k) { o[k] = s[k]; }); return o; }
+
+/* Media halaman utama: slide foto, video profil sekolah, foto Pembina */
+function driveIdOf_(v) { const m = String(v || '').match(/(?:\/file\/d\/|\/d\/|[?&]id=)([A-Za-z0-9_-]{20,})/); return m ? m[1] : ''; }
+function slidesOf_(raw) {
+  try { const a = JSON.parse(raw || '[]'); return Array.isArray(a) ? a.filter(function (x) { return x && x.u; }) : []; } catch (e) { return []; }
+}
+function landingMedia_() {
+  const s = settings_();
+  return { advisor_photo: s.advisor_photo || '', slides: slidesOf_(s.hero_slides), video: s.profile_video || '', video_caption: s.video_caption || '' };
+}
+function normSlides_(raw) {
+  let a;
+  try { a = raw ? JSON.parse(raw) : []; } catch (e) { throw new Error('Data slide foto tidak valid.'); }
+  if (!Array.isArray(a)) throw new Error('Data slide foto tidak valid.');
+  if (a.length > 12) throw new Error('Slide foto maksimal 12.');
+  const out = a.map(function (x) {
+    let u = url_(x && x.u); if (!u) return null;
+    const id = /(drive|docs)\.google\.com/i.test(u) ? driveIdOf_(u) : '';
+    if (id) u = 'https://drive.google.com/thumbnail?id=' + id + '&sz=w1600';
+    return { u: u, c: str_(x.c, 140) };
+  }).filter(Boolean);
+  return out.length ? JSON.stringify(out) : '';
+}
+function normVideo_(v) {
+  v = url_(v); if (!v) return '';
+  if (/(youtube\.com\/(watch\?|shorts\/|embed\/|live\/)|youtu\.be\/)/i.test(v)) return v;
+  if (/drive\.google\.com/i.test(v) && driveIdOf_(v)) return 'https://drive.google.com/file/d/' + driveIdOf_(v) + '/view';
+  if (/\.(mp4|webm)([?#]|$)/i.test(v)) return v;
+  throw new Error('Video profil harus berupa tautan YouTube, Google Drive, atau berkas .mp4/.webm.');
+}
+
+/* ---------------------------------------------------------------------------
+   9. LEVEL, ATURAN XP, STREAK
+   ------------------------------------------------------------------------ */
+function levels_() { return rows_('Levels').slice().sort(function (a, b) { return a.xp - b.xp; }); }
+function levelInfo_(xp) {
+  const L = levels_(); let cur = L[0] || { level: 1, name: 'Starter', xp: 0 }, next = null;
+  for (let i = 0; i < L.length; i++) { if (xp >= L[i].xp) { cur = L[i]; next = L[i + 1] || null; } }
+  return { level: cur.level, name: cur.name, floor: cur.xp, next: next ? next.xp : null, nextName: next ? next.name : '' };
+}
+function rule_(key, def) {
+  const r = rows_('Rules').filter(function (x) { return x.key === key; })[0];
+  if (!r) return def;
+  return r.active ? r.xp : 0;
+}
+/** Streak yang ditampilkan: 0 bila hari kemarin dan hari ini kosong. */
+function streakNow_(u) { return (u.last_active === ymd_() || u.last_active === ymdShift_(-1)) ? (u.streak || 0) : 0; }
+
+/* Agregat XP harian 40 hari terakhir (untuk leaderboard & grafik) */
+function xpAgg_() {
+  let a = CacheX.get('xpagg');
+  if (a) return a;
+  a = {}; const min = ymdShift_(-40);
+  tail_('XPLog', 12000).forEach(function (r) {
+    const d = ymd_(new Date(r.at)); if (d < min) return;
+    a[d] = a[d] || {}; a[d][r.user_id] = (a[d][r.user_id] || 0) + r.amount;
+  });
+  CacheX.put('xpagg', a, 21600);
+  return a;
+}
+function aggAdd_(uid, amount) {
+  const a = CacheX.get('xpagg'); if (!a) return;
+  const d = ymd_(), min = ymdShift_(-40);
+  a[d] = a[d] || {}; a[d][uid] = (a[d][uid] || 0) + amount;
+  Object.keys(a).forEach(function (k) { if (Number(k) < min) delete a[k]; });
+  CacheX.put('xpagg', a, 21600);
+}
+
+/**
+ * Beri XP (WAJIB di dalam withLock_). Mengurus streak, level, badge, notifikasi.
+ * Mengembalikan objek reward untuk animasi di frontend.
+ */
+function awardXP_(uid, amount, source, ref, reason, by) {
+  amount = Math.round(Number(amount) || 0);
+  const today = ymd_(), yesterday = ymdShift_(-1);
+  let streakBonus = 0, before = null;
+  const after = update_('Users', uid, function (cur) {
+    before = { xp: cur.xp, level: cur.level, streak: cur.streak };
+    const p = {};
+    if (amount > 0 && source !== 'manual' && cur.last_active !== today) {
+      p.streak = cur.last_active === yesterday ? (cur.streak || 0) + 1 : 1;
+      p.last_active = today;
+      if (p.streak >= 7 && p.streak % 7 === 0) streakBonus = rule_('streak_bonus', 20);
+    }
+    p.xp = Math.max(0, (cur.xp || 0) + amount + streakBonus);
+    p.level = levelInfo_(p.xp).level;
+    return p;
+  });
+  if (!after) return null;
+  const logs = [];
+  const now = Date.now();
+  if (amount) logs.push({ id: nid_('X'), user_id: uid, amount: amount, source: source, ref: ref || '', reason: str_(reason, 200), by: by || 'system', at: now });
+  if (streakBonus) logs.push({ id: nid_('X'), user_id: uid, amount: streakBonus, source: 'streak', ref: 'S' + after.streak, reason: 'Bonus streak ' + after.streak + ' hari', by: 'system', at: now });
+  insert_('XPLog', logs);
+  aggAdd_(uid, amount + streakBonus);
+  const li = levelInfo_(after.xp);
+  const reward = { xp: amount + streakBonus, total: after.xp, level: li.level, levelName: li.name, next: li.next, floor: li.floor,
+    leveledUp: after.level > before.level, streak: streakNow_(after), streakBonus: streakBonus, badges: [] };
+  if (reward.leveledUp) notify_([uid], 'level', 'Naik ke Level ' + li.level, 'Selamat! Kamu sekarang ' + li.name + '.', '#/home');
+  if (amount > 0 && source !== 'manual') reward.badges = checkBadges_(uid);
+  return reward;
+}
+
+/* ---------------------------------------------------------------------------
+   10. BADGE OTOMATIS
+   ------------------------------------------------------------------------ */
+function statsUser_(uid) {
+  need_(['Progress', 'Submissions', 'Attempts', 'Challenges', 'Users']);
+  const prog = rows_('Progress').filter(function (p) { return p.user_id === uid; });
+  const subs = rows_('Submissions').filter(function (s) { return s.user_id === uid && s.status === 'completed'; });
+  const chMap = {}; rows_('Challenges').forEach(function (c) { chMap[c.id] = c; });
+  const att = rows_('Attempts').filter(function (a) { return a.user_id === uid; });
+  const quizSet = {}; let perfect = 0;
+  att.forEach(function (a) { quizSet[a.quiz_id] = 1; if (a.score >= 100) perfect++; });
+  const skillCh = {}; const doneCh = {};
+  subs.forEach(function (s) { if (doneCh[s.challenge_id]) return; doneCh[s.challenge_id] = 1; const c = chMap[s.challenge_id]; if (c) skillCh[c.skill] = (skillCh[c.skill] || 0) + 1; });
+  const u = userById_(uid) || {};
+  return {
+    xp: u.xp || 0, streak: u.streak || 0,
+    materials: prog.filter(function (p) { return p.kind === 'material'; }).length,
+    vocab: prog.filter(function (p) { return p.kind === 'vocab'; }).length,
+    challenges: Object.keys(doneCh).length, skillCh: skillCh,
+    quizzes: Object.keys(quizSet).length, perfect: perfect
+  };
+}
+function badgeProgress_(b, st) {
+  const v = Math.max(1, b.value || 1);
+  let cur = 0;
+  switch (b.criteria) {
+    case 'xp': cur = st.xp; break;
+    case 'streak': cur = st.streak; break;
+    case 'materials': cur = st.materials; break;
+    case 'vocab': cur = st.vocab; break;
+    case 'challenges': cur = st.challenges; break;
+    case 'skill_challenges': cur = st.skillCh[b.skill] || 0; break;
+    case 'quizzes': cur = st.quizzes; break;
+    case 'quiz_perfect': cur = st.perfect; break;
+    default: return null; // manual
+  }
+  return { cur: Math.min(cur, v), target: v };
+}
+function checkBadges_(uid) {
+  const have = {}; rows_('UserBadges').forEach(function (ub) { if (ub.user_id === uid) have[ub.badge_id] = 1; });
+  const st = statsUser_(uid), baru = [];
+  rows_('Badges').forEach(function (b) {
+    if (!b.active || have[b.id]) return;
+    const p = badgeProgress_(b, st);
+    if (p && p.cur >= p.target) baru.push(b);
+  });
+  if (!baru.length) return [];
+  insert_('UserBadges', baru.map(function (b) { return { id: nid_('UB'), user_id: uid, badge_id: b.id, note: '', by: 'system', at: Date.now() }; }));
+  baru.forEach(function (b) { notify_([uid], 'badge', 'Badge baru: ' + b.name, b.description, '#/badges'); });
+  return baru.map(function (b) { return { id: b.id, name: b.name, icon: b.icon, tone: b.tone, description: b.description }; });
+}
+
+/* ---------------------------------------------------------------------------
+   11. NOTIFIKASI DALAM APLIKASI
+   ------------------------------------------------------------------------ */
+function notify_(uids, type, title, body, link) {
+  const now = Date.now(), seen = {};
+  const list = uids.filter(function (u) { if (!u || seen[u]) return false; seen[u] = 1; return true; });
+  if (!list.length) return;
+  insert_('Notifications', list.map(function (u) {
+    return { id: nid_('N'), user_id: u, type: type, title: str_(title, 140), body: str_(body, 300), link: link || '', read: false, at: now };
+  }));
+  bump_(list.map(function (u) { return 'n_' + u; }));
+}
+function notifList_(uid) {
+  const v = vers_(['n_' + uid])['n_' + uid], key = 'NL_' + uid + '_' + v;
+  let list = CacheX.get(key);
+  if (!list) {
+    list = tail_('Notifications', 6000).filter(function (n) { return n.user_id === uid; }).slice(-60).reverse()
+      .map(function (n) { return { id: n.id, type: n.type, title: n.title, body: n.body, link: n.link, read: n.read, at: n.at }; });
+    CacheX.put(key, list, 21600);
+  }
+  return list;
+}
+function activeIds_(role) {
+  return rows_('Users').filter(function (u) { return u.status === 'active' && (!role || u.role === role || (Array.isArray(role) && role.indexOf(u.role) > -1)); })
+    .map(function (u) { return u.id; });
+}
+/* ---------------------------------------------------------------------------
+   12. PUBLIK & AUTENTIKASI
+   ------------------------------------------------------------------------ */
+function meOf_(u) {
+  const li = levelInfo_(u.xp || 0);
+  return { id: u.id, username: u.username, name: u.name, role: u.role, class: u.class, grade: u.grade, wa: u.wa, photo: photoOf_(u.id),
+    xp: u.xp || 0, level: li.level, levelName: li.name, floor: li.floor, next: li.next, nextName: li.nextName,
+    streak: streakNow_(u), must_change: u.must_change, show_photo: u.show_photo, show_class: u.show_class,
+    mascot_on: u.mascot_on !== false, reduce_motion: u.reduce_motion };
+}
+function pubUser_(u) {
+  return { id: u.id, name: u.name, class: u.show_class !== false ? u.class : '', photo: u.show_photo ? photoOf_(u.id) : '', level: levelInfo_(u.xp || 0).level };
+}
+function pubAnn_(a) { return { id: a.id, title: a.title, body: a.body, type: a.type, event_at: a.event_at, location: a.location, created_at: a.created_at }; }
+
+route_('pub.home', null, function () {
+  const key = 'PUB_' + vers_(['adm']).adm;
+  let d = CacheX.get(key);
+  if (!d) {
+    need_(['Settings', 'Announcements', 'Users', 'Submissions', 'Materials', 'Levels']);
+    d = {
+      settings: publicSettings_(),
+      media: landingMedia_(),
+      announcements: rows_('Announcements').filter(function (a) { return a.status === 'published' && a.public; })
+        .sort(function (a, b) { return b.created_at - a.created_at; }).slice(0, 6).map(pubAnn_),
+      stats: {
+        members: rows_('Users').filter(function (u) { return u.role === 'student' && u.status === 'active'; }).length,
+        skills: SKILLS.length,
+        materials: rows_('Materials').filter(function (m) { return m.status === 'published'; }).length,
+        challengesDone: rows_('Submissions').filter(function (s) { return s.status === 'completed'; }).length
+      }
+    };
+    CacheX.put(key, d, 600);
+  }
+  return ok_(d);
+});
+
+route_('auth.login', null, function (ctx, d) {
+  const uname = str_(d.username, 40).toLowerCase(), pass = String(d.password || '');
+  if (!uname || !pass) return fail_('Isi username dan kata sandi.');
+  const c = CacheService.getScriptCache(), lk = 'll_' + uname, fk = 'lf_' + uname;
+  const until = Number(c.get(lk) || 0);
+  if (until > Date.now()) return fail_('Terlalu banyak percobaan gagal. Coba lagi dalam ' + Math.ceil((until - Date.now()) / 60000) + ' menit.', { code: 'LOCKED' });
+  const u = rows_('Users').filter(function (x) { return String(x.username).toLowerCase() === uname; })[0];
+  const benar = u ? cekSandi_(u.id, pass) : (hashPass_(pass, 'x'), false);
+  if (!benar) {
+    const n = Number(c.get(fk) || 0) + 1;
+    c.put(fk, String(n), 900);
+    if (n >= 5) { c.put(lk, String(Date.now() + 15 * 60000), 900); c.remove(fk); }
+    audit_({ actor: uname }, 'LOGIN_GAGAL', 'Akun', 'Percobaan ke-' + n);
+    Utilities.sleep(400);
+    return fail_(n >= 5 ? 'Terlalu banyak percobaan gagal. Akun dikunci 15 menit.' :
+      'Username atau kata sandi salah.' + (n >= 3 ? ' Sisa percobaan: ' + (5 - n) + '.' : ''), { code: 'BAD_LOGIN' });
+  }
+  if (u.status !== 'active') return fail_('Akun Anda nonaktif. Hubungi Admin English Club.', { code: 'INACTIVE' });
+  c.remove(fk);
+  withLock_(function () { update_('Users', u.id, { last_login: Date.now() }); });
+  audit_({ user: u }, 'LOGIN', 'Akun', '');
+  return ok_({ token: buatSesi_(u, !!d.remember), me: meOf_(u), settings: publicSettings_() });
+}, { write: true });
+
+route_('auth.me', ALL, function (ctx) {
+  return ok_({ me: meOf_(ctx.user), settings: publicSettings_(), unread: notifList_(ctx.user.id).filter(function (n) { return !n.read; }).length });
+}, { mc: true });
+
+route_('auth.logout', ALL, function (ctx) {
+  const t = readToken_(ctx.token);
+  if (t) CacheService.getScriptCache().put('rvt_' + t.sig, '1', Math.max(60, Math.min(21600, Math.ceil((t.p.x - Date.now()) / 1000))));
+  return ok_(null, 'Anda sudah keluar.');
+}, { mc: true, write: true });
+
+route_('auth.logoutAll', ALL, function (ctx) {
+  revokeAll_(ctx.user.id);
+  audit_(ctx, 'KELUAR_SEMUA', 'Akun', '');
+  return ok_(null, 'Semua perangkat sudah dikeluarkan.');
+}, { mc: true, write: true });
+
+route_('auth.changePassword', ALL, function (ctx, d) {
+  const u = ctx.user, lama = String(d.old || ''), baru = String(d.new || '');
+  if (!cekSandi_(u.id, lama)) return fail_('Kata sandi lama salah.');
+  const k = kekuatanSandi_(baru); if (k) return fail_(k);
+  if (lama === baru) return fail_('Kata sandi baru harus berbeda dari yang lama.');
+  if (baru.toLowerCase().indexOf(String(u.username).toLowerCase()) > -1) return fail_('Kata sandi tidak boleh memuat username.');
+  setSandi_(u.id, baru);
+  revokeAll_(u.id);
+  Utilities.sleep(5);
+  const after = withLock_(function () { return update_('Users', u.id, { must_change: false }); });
+  audit_(ctx, 'GANTI_SANDI', 'Akun', '');
+  return ok_({ token: buatSesi_(after, false), me: meOf_(after) }, 'Kata sandi berhasil diganti.');
+}, { mc: true, write: true });
+
+route_('profile.update', ALL, function (ctx, d) {
+  const p = {};
+  if ('photo' in d) {
+    const ph = String(d.photo || '');
+    if (ph && (!/^data:image\/(webp|jpeg|png);base64,/.test(ph) || ph.length > 12000)) return fail_('Foto harus berupa gambar kecil (otomatis diperkecil oleh aplikasi).');
+    withLock_(function () { if (!update_('Avatars', ctx.user.id, { photo: ph })) insert_('Avatars', { id: ctx.user.id, photo: ph }); });
+  }
+  ['show_photo', 'show_class', 'mascot_on', 'reduce_motion'].forEach(function (k) { if (k in d) p[k] = !!d[k]; });
+  const u = Object.keys(p).length ? withLock_(function () { return update_('Users', ctx.user.id, p); }) : userById_(ctx.user.id);
+  return ok_({ me: meOf_(u) }, 'Profil disimpan.');
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   13. NOTIFIKASI & PENGUMUMAN
+   ------------------------------------------------------------------------ */
+route_('notif.list', ALL, function (ctx) {
+  const list = notifList_(ctx.user.id);
+  return ok_({ items: list, unread: list.filter(function (n) { return !n.read; }).length });
+});
+route_('notif.count', ALL, function (ctx) {
+  return ok_({ unread: notifList_(ctx.user.id).filter(function (n) { return !n.read; }).length });
+});
+route_('notif.read', ALL, function (ctx, d) {
+  const uid = ctx.user.id, want = {};
+  (Array.isArray(d.ids) ? d.ids : []).forEach(function (i) { want[String(i)] = 1; });
+  const all = !!d.all;
+  withLock_(function () {
+    const sh = sh_('Notifications'), last = sh.getLastRow(); if (last < 2) return;
+    const start = Math.max(2, last - 5999), vals = sh.getRange(start, 1, last - start + 1, 2).getValues();
+    const col = String.fromCharCode(64 + COLS.Notifications.map(function (c) { return c.k; }).indexOf('read') + 1);
+    const refs = [];
+    vals.forEach(function (r, i) { if (r[1] === uid && (all || want[String(r[0])])) refs.push(col + (start + i)); });
+    if (refs.length) { sh.getRangeList(refs.slice(-300)).setValue(true); touch_('Notifications'); }
+  });
+  bump_(['n_' + uid]);
+  return ok_(null);
+}, { write: true });
+
+route_('announcements.list', ALL, function () {
+  return ok_(rows_('Announcements').filter(function (a) { return a.status === 'published'; })
+    .sort(function (a, b) { return b.created_at - a.created_at; }).slice(0, 30).map(pubAnn_));
+});
+
+/* ---------------------------------------------------------------------------
+   14. DASHBOARD SISWA
+   ------------------------------------------------------------------------ */
+function vocabToday_() {
+  const v = rows_('Vocab'); if (!v.length) return null;
+  const day = Math.floor((Date.now() + 7 * 3600e3) / 864e5);
+  return v[day % v.length];
+}
+function bestByQuiz_(uid) {
+  const best = {}, xp = {}, count = {};
+  rows_('Attempts').forEach(function (a) {
+    if (a.user_id !== uid) return;
+    count[a.quiz_id] = (count[a.quiz_id] || 0) + 1;
+    xp[a.quiz_id] = (xp[a.quiz_id] || 0) + a.xp;
+    if (!best[a.quiz_id] || a.score > best[a.quiz_id].score) best[a.quiz_id] = a;
+  });
+  return { best: best, xp: xp, count: count };
+}
+/** Skor 0–100 per keterampilan: rata-rata dari materi selesai, akurasi kuis, dan nilai tugas. */
+function skillScores_(uid) {
+  need_(['Materials', 'Progress', 'Attempts', 'Quizzes', 'Submissions', 'Challenges']);
+  const done = {}; rows_('Progress').forEach(function (p) { if (p.user_id === uid && p.kind === 'material') done[p.ref] = 1; });
+  const qCat = {}; rows_('Quizzes').forEach(function (q) { qCat[q.id] = q.category; });
+  const chSkill = {}; rows_('Challenges').forEach(function (c) { chSkill[c.id] = c.skill; });
+  const best = bestByQuiz_(uid).best;
+  const subs = rows_('Submissions').filter(function (s) { return s.user_id === uid && (s.status === 'completed' || s.status === 'reviewed') && s.score > 0; });
+  const out = {};
+  SKILLS.forEach(function (sk) {
+    const parts = [];
+    const mats = rows_('Materials').filter(function (m) { return m.status === 'published' && m.skill === sk; });
+    if (mats.length) parts.push(mats.filter(function (m) { return done[m.id]; }).length / mats.length);
+    const qs = Object.keys(best).filter(function (q) { return qCat[q] === sk; });
+    if (qs.length) parts.push(qs.reduce(function (a, q) { return a + best[q].score; }, 0) / qs.length / 100);
+    const ss = subs.filter(function (s) { return chSkill[s.challenge_id] === sk; });
+    if (ss.length) parts.push(ss.reduce(function (a, s) { return a + s.score; }, 0) / ss.length / 100);
+    out[sk] = parts.length ? Math.round(parts.reduce(function (a, b) { return a + b; }, 0) / parts.length * 100) : 0;
+  });
+  return out;
+}
+function subsOf_(uid) {
+  return rows_('Submissions').filter(function (s) { return s.user_id === uid; }).sort(function (a, b) { return a.submitted_at - b.submitted_at; });
+}
+function chState_(c, mine) {
+  const last = mine.length ? mine[mine.length - 1] : null, now = Date.now();
+  if (last) return last.status;
+  if (c.start_at && c.start_at > now) return 'upcoming';
+  if (c.deadline && c.deadline < now) return 'expired';
+  return 'open';
+}
+function chPublic_(c, uid, subsByCh) {
+  const mine = (subsByCh && subsByCh[c.id]) || [];
+  const last = mine.length ? mine[mine.length - 1] : null;
+  return { id: c.id, type: c.type, title: c.title, description: c.description, skill: c.skill, difficulty: c.difficulty,
+    start_at: c.start_at, deadline: c.deadline, xp: c.xp, sub_type: c.sub_type, quiz_id: c.quiz_id,
+    state: chState_(c, mine), score: last ? last.score : 0, earned: last && last.status === 'completed' ? last.xp : 0 };
+}
+function liveChallenges_() {
+  const now = Date.now();
+  return rows_('Challenges').filter(function (c) { return c.status === 'published' && (!c.start_at || c.start_at <= now); });
+}
+
+route_('st.home', STUDENT, function (ctx) {
+  need_(['Users', 'Levels', 'Rules', 'Vocab', 'Progress', 'Challenges', 'Submissions', 'Attempts', 'Quizzes', 'Materials', 'Badges', 'UserBadges']);
+  const u = ctx.user, uid = u.id, now = Date.now();
+  const subsBy = {}; subsOf_(uid).forEach(function (s) { (subsBy[s.challenge_id] = subsBy[s.challenge_id] || []).push(s); });
+  const live = liveChallenges_();
+  const pick = function (type) {
+    const list = live.filter(function (c) { return c.type === type; }).map(function (c) { return chPublic_(c, uid, subsBy); });
+    const open = list.filter(function (c) { return c.state === 'open' || c.state === 'revision'; }).sort(function (a, b) { return (a.deadline || 9e15) - (b.deadline || 9e15); });
+    if (open.length) return open[0];
+    const recent = list.filter(function (c) { return !c.deadline || c.deadline > now - 864e5; }).sort(function (a, b) { return (b.deadline || 0) - (a.deadline || 0); });
+    return recent[0] || null;
+  };
+  const v = vocabToday_();
+  const learned = v ? rows_('Progress').some(function (p) { return p.user_id === uid && p.kind === 'vocab' && p.ref === 'V' + ymd_(); }) : false;
+  const agg = xpAgg_(), series = [];
+  for (let i = 29; i >= 0; i--) { const d = ymdShift_(-i); series.push({ d: d, xp: (agg[d] && agg[d][uid]) || 0 }); }
+  const bq = bestByQuiz_(uid), qids = Object.keys(bq.best);
+  const quizAvg = qids.length ? Math.round(qids.reduce(function (a, q) { return a + bq.best[q].score; }, 0) / qids.length) : 0;
+  const badgeMap = {}; rows_('Badges').forEach(function (b) { badgeMap[b.id] = b; });
+  const myBadges = rows_('UserBadges').filter(function (x) { return x.user_id === uid && badgeMap[x.badge_id]; }).sort(function (a, b) { return b.at - a.at; });
+  const chAll = {}; rows_('Challenges').forEach(function (c) { chAll[c.id] = c; });
+  const matMap = {}; rows_('Materials').forEach(function (m) { matMap[m.id] = m; });
+  const qMap = {}; rows_('Quizzes').forEach(function (q) { qMap[q.id] = q; });
+  const act = [];
+  rows_('Progress').forEach(function (p) {
+    if (p.user_id !== uid) return;
+    if (p.kind === 'material' && matMap[p.ref]) act.push({ kind: 'material', title: 'Menyelesaikan materi “' + matMap[p.ref].title + '”', at: p.at });
+    if (p.kind === 'vocab') act.push({ kind: 'vocab', title: 'Mempelajari kosakata hari ini', at: p.at });
+  });
+  rows_('Attempts').forEach(function (a) { if (a.user_id === uid) act.push({ kind: 'quiz', title: 'Kuis “' + ((qMap[a.quiz_id] || {}).title || '-') + '” · skor ' + a.score, xp: a.xp, at: a.finished_at }); });
+  Object.keys(subsBy).forEach(function (cid) { subsBy[cid].forEach(function (s) {
+    if (s.reviewed_by !== 'system') act.push({ kind: 'submission', title: 'Mengumpulkan “' + ((chAll[cid] || {}).title || '-') + '”', at: s.submitted_at });
+    if (s.status === 'completed') act.push({ kind: 'completed', title: 'Tugas “' + ((chAll[cid] || {}).title || '-') + '” dinilai ' + s.score, xp: s.xp, at: s.reviewed_at });
+  }); });
+  myBadges.forEach(function (x) { act.push({ kind: 'badge', title: 'Mendapat badge ' + badgeMap[x.badge_id].name, at: x.at }); });
+  act.sort(function (a, b) { return b.at - a.at; });
+  const fb = [].concat.apply([], Object.keys(subsBy).map(function (k) { return subsBy[k]; }))
+    .filter(function (s) { return s.feedback; }).sort(function (a, b) { return b.reviewed_at - a.reviewed_at; })[0];
+  let fbOut = null;
+  if (fb) { const rv = userById_(fb.reviewed_by) || {}; fbOut = { challenge: (chAll[fb.challenge_id] || {}).title || '', feedback: fb.feedback, score: fb.score, status: fb.status, by: rv.name || 'Pembina', at: fb.reviewed_at }; }
+  const allSubsDone = Object.keys(subsBy).filter(function (k) { return subsBy[k].some(function (s) { return s.status === 'completed'; }); });
+  const chStats = { daily: 0, dailyTotal: 0, weekly: 0, weeklyTotal: 0 };
+  rows_('Challenges').forEach(function (c) {
+    if (c.status !== 'published' || (c.type !== 'daily' && c.type !== 'weekly')) return;
+    if (c.start_at && c.start_at > now) return;
+    if (c.created_at < now - 30 * 864e5 && !(subsBy[c.id])) return;
+    chStats[c.type + 'Total']++;
+    if (allSubsDone.indexOf(c.id) > -1) chStats[c.type]++;
+  });
+  return ok_({
+    me: meOf_(u),
+    vocab: v ? { word: v.word, phonetic: v.phonetic, pos: v.pos, meaning: v.meaning, example: v.example, learned: learned, xp: rule_('vocab_daily', 5) } : null,
+    daily: pick('daily'), weekly: pick('weekly'),
+    skills: skillScores_(uid), series: series,
+    quiz: { done: qids.length, avg: quizAvg },
+    challenges: { completed: allSubsDone.length, daily: chStats.daily, dailyTotal: chStats.dailyTotal, weekly: chStats.weekly, weeklyTotal: chStats.weeklyTotal },
+    badges: { earned: myBadges.length, total: rows_('Badges').filter(function (b) { return b.active; }).length,
+      recent: myBadges.slice(0, 4).map(function (x) { const b = badgeMap[x.badge_id]; return { id: b.id, name: b.name, icon: b.icon, tone: b.tone, description: b.description }; }) },
+    activity: act.slice(0, 8), feedback: fbOut
+  });
+});
+
+/* ---------------------------------------------------------------------------
+   15. ENGLISH SKILL ZONE & MATERI
+   ------------------------------------------------------------------------ */
+function matLite_(m, done) {
+  return { id: m.id, title: m.title, skill: m.skill, difficulty: m.difficulty, type: m.type, summary: m.summary, url: m.url,
+    file_name: m.file_name, file_mime: m.file_mime, file_size: m.file_size, has_file: !!m.file_id, in_library: m.in_library,
+    xp: m.xp || rule_('material_default', 10), done: !!(done && done[m.id]), updated_at: m.updated_at || m.created_at, status: m.status };
+}
+function sortMat_(a, b) { return (a.sort || 0) - (b.sort || 0) || a.created_at - b.created_at; }
+function doneMap_(uid) { const d = {}; rows_('Progress').forEach(function (p) { if (p.user_id === uid && p.kind === 'material') d[p.ref] = 1; }); return d; }
+
+route_('skills.overview', ALL, function (ctx) {
+  need_(['Materials', 'Progress', 'Rules']);
+  const done = doneMap_(ctx.user.id);
+  const pub = rows_('Materials').filter(function (m) { return m.status === 'published'; }).sort(sortMat_);
+  const cats = MATERI_KATEGORI.map(function (k) {
+    const list = pub.filter(function (m) { return m.skill === k; });
+    return { skill: k, total: list.length, done: list.filter(function (m) { return done[m.id]; }).length,
+      xp: list.reduce(function (a, m) { return a + (m.xp || rule_('material_default', 10)); }, 0) };
+  });
+  const latest = function (k) { const l = pub.filter(function (m) { return m.skill === k; }); return l.length ? matLite_(l[l.length - 1], done) : null; };
+  const started = {}; pub.forEach(function (m) { if (done[m.id]) started[m.skill] = 1; });
+  let next = pub.filter(function (m) { return !done[m.id] && started[m.skill]; });
+  if (next.length < 3) next = next.concat(pub.filter(function (m) { return !done[m.id] && !started[m.skill]; }));
+  return ok_({ categories: cats, pronunciation: latest('Pronunciation'), idiom: latest('Idiom'),
+    next: next.slice(0, 3).map(function (m) { return matLite_(m, done); }),
+    totals: { done: Object.keys(done).length, total: pub.length } });
+});
+
+route_('materials.list', ALL, function (ctx, d) {
+  need_(['Materials', 'Progress', 'Rules']);
+  const done = doneMap_(ctx.user.id), sk = str_(d.skill, 30);
+  return ok_(rows_('Materials').filter(function (m) { return m.status === 'published' && (!sk || m.skill === sk); }).sort(sortMat_)
+    .map(function (m) { return matLite_(m, done); }));
+});
+
+route_('material.get', ALL, function (ctx, d) {
+  need_(['Materials', 'Progress', 'Rules', 'Users']);
+  const m = byId_('Materials', d.id);
+  const staff = STAFF.indexOf(ctx.user.role) > -1;
+  if (!m || (m.status !== 'published' && !staff)) return fail_('Materi tidak ditemukan atau belum diterbitkan.');
+  const done = doneMap_(ctx.user.id);
+  const sib = rows_('Materials').filter(function (x) { return x.skill === m.skill && (x.status === 'published' || staff); }).sort(sortMat_);
+  const i = sib.map(function (x) { return x.id; }).indexOf(m.id);
+  const out = matLite_(m, done);
+  out.body = m.body;
+  out.author = (userById_(m.created_by) || {}).name || '';
+  return ok_({ material: out, siblings: sib.map(function (x) { return { id: x.id, title: x.title, done: !!done[x.id] }; }),
+    prev: i > 0 ? sib[i - 1].id : '', next: i < sib.length - 1 ? sib[i + 1].id : '' });
+});
+
+route_('material.complete', STUDENT, function (ctx, d) {
+  const uid = ctx.user.id;
+  return withLock_(function () {
+    const m = byId_('Materials', d.id);
+    if (!m || m.status !== 'published') return fail_('Materi tidak ditemukan.');
+    if (rows_('Progress').some(function (p) { return p.user_id === uid && p.kind === 'material' && p.ref === m.id; }))
+      return ok_({ already: true }, 'Materi ini sudah kamu selesaikan.');
+    insert_('Progress', { id: nid_('P'), user_id: uid, ref: m.id, kind: 'material', at: Date.now() });
+    const reward = awardXP_(uid, m.xp || rule_('material_default', 10), 'material', m.id, 'Materi: ' + m.title);
+    const r = ok_({ reward: reward }, 'Materi selesai!'); r.reward = reward; return r;
+  });
+}, { write: true });
+
+route_('vocab.learned', STUDENT, function (ctx) {
+  const uid = ctx.user.id, ref = 'V' + ymd_();
+  return withLock_(function () {
+    const v = vocabToday_(); if (!v) return fail_('Belum ada kosakata hari ini.');
+    if (rows_('Progress').some(function (p) { return p.user_id === uid && p.kind === 'vocab' && p.ref === ref; })) return ok_({ already: true }, 'Sudah dicatat hari ini.');
+    insert_('Progress', { id: nid_('P'), user_id: uid, ref: ref, kind: 'vocab', at: Date.now() });
+    const reward = awardXP_(uid, rule_('vocab_daily', 5), 'vocab', ref, 'Kosakata: ' + v.word);
+    const r = ok_({ reward: reward }, 'Kosakata dicatat!'); r.reward = reward; return r;
+  });
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   16. TANTANGAN & PENGUMPULAN TUGAS
+   ------------------------------------------------------------------------ */
+const RUBRIK_DEFAULT = [
+  { name: 'Isi & ketepatan tugas', max: 25 }, { name: 'Kelancaran', max: 25 },
+  { name: 'Kosakata', max: 25 }, { name: 'Tata bahasa & pengucapan', max: 25 }
+];
+function rubricOf_(c) { const r = json_(c.rubric, null); return Array.isArray(r) && r.length ? r : RUBRIK_DEFAULT; }
+
+route_('challenges.list', ALL, function (ctx) {
+  need_(['Challenges', 'Submissions', 'Quizzes']);
+  const uid = ctx.user.id, subsBy = {};
+  subsOf_(uid).forEach(function (s) { (subsBy[s.challenge_id] = subsBy[s.challenge_id] || []).push(s); });
+  return ok_(liveChallenges_().map(function (c) { return chPublic_(c, uid, subsBy); })
+    .sort(function (a, b) { return (a.deadline || 9e15) - (b.deadline || 9e15); }));
+});
+
+route_('challenge.get', ALL, function (ctx, d) {
+  need_(['Challenges', 'Submissions', 'Quizzes', 'Users', 'Settings']);
+  const c = byId_('Challenges', d.id), staff = STAFF.indexOf(ctx.user.role) > -1;
+  if (!c || (c.status !== 'published' && !staff)) return fail_('Tantangan tidak ditemukan.');
+  const mine = subsOf_(ctx.user.id).filter(function (s) { return s.challenge_id === c.id; });
+  const pub = chPublic_(c, ctx.user.id, { [c.id]: mine });
+  pub.instructions = c.instructions; pub.rubric = rubricOf_(c);
+  pub.author = (userById_(c.created_by) || {}).name || '';
+  const q = c.quiz_id ? byId_('Quizzes', c.quiz_id) : null;
+  const s = settings_();
+  return ok_({ challenge: pub, quiz: q ? { id: q.id, title: q.title, time_limit: q.time_limit } : null,
+    submissions: mine.slice().reverse().map(function (x) {
+      return { id: x.id, attempt: x.attempt, status: x.status, score: x.score, feedback: x.feedback, rubric_scores: json_(x.rubric_scores, []),
+        xp: x.xp, file_name: x.file_name, file_mime: x.file_mime, has_file: !!x.file_id, link: x.link, text: x.text, note: x.note, submitted_at: x.submitted_at, reviewed_at: x.reviewed_at };
+    }),
+    canSubmit: ctx.user.role === 'student' && c.sub_type !== 'quiz' && (pub.state === 'open' || pub.state === 'revision'),
+    upload: { max_mb: Number(s.max_upload_mb) || 10, ext: s.allowed_ext } });
+});
+
+const MIME = { mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', mp4: 'video/mp4', webm: 'video/webm', pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+function saveUpload_(file, folderProp, subName) {
+  const s = settings_();
+  const name = str_(file && file.name, 120).replace(/[\\/:*?"<>|]+/g, '_') || 'berkas';
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  const allowed = String(s.allowed_ext).split(',').map(function (x) { return x.trim().toLowerCase(); });
+  if (allowed.indexOf(ext) === -1) throw new Error('Format .' + ext + ' tidak diizinkan. Format yang diterima: ' + allowed.join(', ') + '.');
+  const b64 = String((file && file.b64) || '').replace(/^data:[^,]*,/, '');
+  if (!b64) throw new Error('Berkas kosong.');
+  const size = Math.floor(b64.length * 3 / 4), maxMb = Number(s.max_upload_mb) || 10;
+  if (size > maxMb * 1048576) throw new Error('Ukuran berkas melebihi ' + maxMb + ' MB. Gunakan tautan Google Drive atau YouTube.');
+  let mime = String((file && file.mime) || '');
+  if (!/^(audio|video|image|application)\//.test(mime)) mime = MIME[ext] || 'application/octet-stream';
+  const blob = Utilities.newBlob(Utilities.base64Decode(b64), mime, name);
+  let folder = DriveApp.getFolderById(prop_(folderProp));
+  if (subName) { const it = folder.getFoldersByName(subName); folder = it.hasNext() ? it.next() : folder.createFolder(subName); }
+  const f = folder.createFile(blob);
+  return { file_id: f.getId(), file_name: name, file_mime: mime, file_size: size };
+}
+
+route_('submission.create', STUDENT, function (ctx, d) {
+  const u = ctx.user, c = byId_('Challenges', d.challengeId);
+  if (!c || c.status !== 'published') return fail_('Tantangan tidak ditemukan.');
+  if (c.sub_type === 'quiz') return fail_('Tantangan ini diselesaikan lewat kuis.');
+  const mine = subsOf_(u.id).filter(function (s) { return s.challenge_id === c.id; });
+  const state = chState_(c, mine);
+  if (state === 'upcoming') return fail_('Tantangan ini belum dibuka.');
+  if (state === 'expired') return fail_('Batas waktu tantangan sudah lewat.');
+  if (state !== 'open' && state !== 'revision') return fail_('Kamu sudah mengumpulkan tugas ini. Tunggu penilaian Pembina.');
+  const link = d.link ? url_(d.link) : '', text = str_(d.text, 8000);
+  const st = c.sub_type || 'file_or_link';
+  if (st === 'text' && !text) return fail_('Tulis jawabanmu terlebih dahulu.');
+  if (st === 'file_or_link' && !d.file && !link) return fail_('Unggah berkas atau tempel tautan terlebih dahulu.');
+  let f = {};
+  if (d.file) f = saveUpload_(d.file, 'FOLDER_SUBMISSIONS', u.username);
+  const sub = withLock_(function () {
+    const row = { id: nid_('S'), challenge_id: c.id, user_id: u.id, attempt: mine.length + 1, file_id: f.file_id || '', file_name: f.file_name || '',
+      file_mime: f.file_mime || '', file_size: f.file_size || 0, link: link, text: text, note: str_(d.note, 1000), consent: !!d.consent,
+      status: 'submitted', score: 0, rubric_scores: '', feedback: '', xp: 0, reviewed_by: '', reviewed_at: 0, submitted_at: Date.now() };
+    insert_('Submissions', row);
+    notify_([u.id], 'submitted', 'Tugas terkumpul', '“' + c.title + '” sudah diterima. Tunggu penilaian Pembina.', '#/submissions');
+    notify_(activeIds_(STAFF), 'sub_new', 'Pengumpulan baru', u.name + ' mengumpulkan “' + c.title + '”.', '#/m/review/' + row.id);
+    return row;
+  });
+  return ok_({ id: sub.id }, 'Tugas berhasil dikumpulkan!');
+}, { write: true });
+
+route_('submissions.mine', STUDENT, function (ctx) {
+  need_(['Submissions', 'Challenges', 'Users']);
+  const ch = {}; rows_('Challenges').forEach(function (c) { ch[c.id] = c; });
+  return ok_(subsOf_(ctx.user.id).reverse().map(function (s) {
+    const c = ch[s.challenge_id] || {};
+    return { id: s.id, challenge_id: s.challenge_id, challenge: c.title || '(dihapus)', skill: c.skill || '', type: c.type || '', rubric: c.id ? rubricOf_(c) : [],
+      attempt: s.attempt, status: s.status, score: s.score, xp: s.xp, feedback: s.feedback, rubric_scores: json_(s.rubric_scores, []),
+      file_name: s.file_name, file_mime: s.file_mime, has_file: !!s.file_id, link: s.link, text: s.text, note: s.note,
+      submitted_at: s.submitted_at, reviewed_at: s.reviewed_at, reviewer: (userById_(s.reviewed_by) || {}).name || '' };
+  }));
+});
+
+/** Sajikan berkas privat setelah cek akses (tidak ada berkas yang dibagikan publik). */
+route_('file.get', ALL, function (ctx, d) {
+  const staff = STAFF.indexOf(ctx.user.role) > -1;
+  let fid = '', name = '', mime = '';
+  if (d.kind === 'sub') {
+    const s = byId_('Submissions', d.id);
+    if (!s || !s.file_id) return fail_('Berkas tidak ditemukan.');
+    if (s.user_id !== ctx.user.id && !staff) return fail_('Anda tidak punya akses ke berkas ini.', { code: 'FORBIDDEN' });
+    fid = s.file_id; name = s.file_name; mime = s.file_mime;
+  } else if (d.kind === 'mat') {
+    const m = byId_('Materials', d.id);
+    if (!m || !m.file_id || (m.status !== 'published' && !staff)) return fail_('Berkas tidak ditemukan.');
+    fid = m.file_id; name = m.file_name; mime = m.file_mime;
+  } else return fail_('Jenis berkas tidak dikenal.');
+  const blob = DriveApp.getFileById(fid).getBlob();
+  return ok_({ name: name, mime: mime || blob.getContentType(), b64: Utilities.base64Encode(blob.getBytes()) });
+});
+
+/* ---------------------------------------------------------------------------
+   17. QUIZ ARENA — kunci jawaban tidak pernah dikirim sebelum kuis diserahkan
+   ------------------------------------------------------------------------ */
+function quizLite_(q, my) {
+  const n = String(q.question_ids || '').split(',').filter(String).length;
+  const out = { id: q.id, title: q.title, category: q.category, description: q.description, time_limit: q.time_limit, attempts: q.attempts, xp: q.xp, questions: n, status: q.status };
+  if (my) {
+    out.tries = my.count[q.id] || 0; out.best = my.best[q.id] ? my.best[q.id].score : null;
+    out.left = q.attempts ? Math.max(0, q.attempts - out.tries) : null;
+  }
+  return out;
+}
+route_('quiz.list', ALL, function (ctx) {
+  need_(['Quizzes', 'Attempts']);
+  const my = bestByQuiz_(ctx.user.id);
+  const list = rows_('Quizzes').filter(function (q) { return q.status === 'published'; }).sort(function (a, b) { return b.created_at - a.created_at; })
+    .map(function (q) { return quizLite_(q, my); });
+  const att = rows_('Attempts').filter(function (a) { return a.user_id === ctx.user.id; });
+  const skill = {};
+  const qCat = {}; rows_('Quizzes').forEach(function (q) { qCat[q.id] = q.category; });
+  att.forEach(function (a) { const k = qCat[a.quiz_id] || 'Lainnya'; skill[k] = skill[k] || { c: 0, t: 0 }; skill[k].c += a.correct; skill[k].t += a.total; });
+  const qmap = {}; rows_('Quizzes').forEach(function (q) { qmap[q.id] = q.title; });
+  return ok_({ quizzes: list,
+    stats: { attempts: att.length, completed: Object.keys(my.best).length,
+      avg: att.length ? Math.round(att.reduce(function (a, x) { return a + x.score; }, 0) / att.length) : 0 },
+    accuracy: Object.keys(skill).map(function (k) { return { skill: k, pct: skill[k].t ? Math.round(skill[k].c / skill[k].t * 100) : 0 }; }),
+    history: att.sort(function (a, b) { return b.finished_at - a.finished_at; }).slice(0, 10)
+      .map(function (a) { return { quiz: qmap[a.quiz_id] || '-', score: a.score, correct: a.correct, total: a.total, duration: a.duration, xp: a.xp, at: a.finished_at }; }) });
+});
+
+route_('quiz.start', STUDENT, function (ctx, d) {
+  need_(['Quizzes', 'Questions', 'Attempts']);
+  const q = byId_('Quizzes', d.id);
+  if (!q || q.status !== 'published') return fail_('Kuis tidak ditemukan.');
+  const tries = rows_('Attempts').filter(function (a) { return a.user_id === ctx.user.id && a.quiz_id === q.id; }).length;
+  if (q.attempts && tries >= q.attempts) return fail_('Kesempatan mengerjakan kuis ini sudah habis.');
+  const qmap = {}; rows_('Questions').forEach(function (x) { qmap[x.id] = x; });
+  const qs = String(q.question_ids || '').split(',').filter(function (id) { return qmap[id]; }).map(function (id) {
+    const x = qmap[id]; return { id: x.id, text: x.text, options: json_(x.options, []) };
+  });
+  if (!qs.length) return fail_('Kuis ini belum memiliki soal.');
+  return ok_({ quiz: quizLite_(q), questions: qs, attempt: tries + 1,
+    token: signToken_({ k: 'quiz', q: q.id, u: ctx.user.id, s: Date.now() }) });
+});
+
+route_('quiz.submit', STUDENT, function (ctx, d) {
+  const t = readToken_(d.token);
+  if (!t || t.p.k !== 'quiz' || t.p.q !== d.id || t.p.u !== ctx.user.id) return fail_('Sesi kuis tidak valid. Mulai ulang kuisnya.');
+  const used = CacheService.getScriptCache();
+  if (used.get('qz_' + t.sig)) return fail_('Jawaban kuis ini sudah dikirim.');
+  return withLock_(function () {
+    need_(['Quizzes', 'Questions', 'Attempts', 'Challenges', 'Submissions', 'Rules']);
+    const q = byId_('Quizzes', d.id); if (!q) return fail_('Kuis tidak ditemukan.');
+    const uid = ctx.user.id, prev = rows_('Attempts').filter(function (a) { return a.user_id === uid && a.quiz_id === q.id; });
+    if (q.attempts && prev.length >= q.attempts) return fail_('Kesempatan mengerjakan kuis ini sudah habis.');
+    const qmap = {}; rows_('Questions').forEach(function (x) { qmap[x.id] = x; });
+    const ids = String(q.question_ids || '').split(',').filter(function (id) { return qmap[id]; });
+    const ans = Array.isArray(d.answers) ? d.answers : [];
+    let correct = 0;
+    const review = ids.map(function (id, i) {
+      const x = qmap[id], pick = ans[i] === null || ans[i] === undefined ? -1 : Number(ans[i]);
+      const ok = pick === x.answer; if (ok) correct++;
+      return { id: id, text: x.text, options: json_(x.options, []), answer: x.answer, picked: pick, correct: ok, explain: x.explain };
+    });
+    const total = ids.length, score = total ? Math.round(correct / total * 100) : 0;
+    const now = Date.now(), dur = Math.round((now - t.p.s) / 1000);
+    const late = q.time_limit > 0 && dur > q.time_limit * 60 + 30;
+    const target = late ? 0 : Math.round((q.xp || rule_('quiz_default', 50)) * score / 100) + (score === 100 ? rule_('quiz_perfect', 10) : 0);
+    const before = prev.reduce(function (a, x) { return a + x.xp; }, 0);
+    const gain = Math.max(0, target - before);
+    insert_('Attempts', { id: nid_('A'), quiz_id: q.id, user_id: uid, started_at: t.p.s, finished_at: now, duration: dur, correct: correct, total: total,
+      score: score, answers: JSON.stringify(ans.slice(0, 200)), xp: gain, late: late });
+    used.put('qz_' + t.sig, '1', 21600);
+    let reward = gain ? awardXP_(uid, gain, 'quiz', q.id, 'Kuis: ' + q.title + ' (' + score + ')') : null;
+    // Tantangan bertipe kuis yang memakai kuis ini → selesai otomatis bila lulus (≥ 60)
+    const done = [];
+    if (score >= 60) {
+      liveChallenges_().filter(function (c) { return c.sub_type === 'quiz' && c.quiz_id === q.id; }).forEach(function (c) {
+        const mine = subsOf_(uid).filter(function (s) { return s.challenge_id === c.id; });
+        if (mine.some(function (s) { return s.status === 'completed'; })) return;
+        if (c.deadline && c.deadline < now) return;
+        const cxp = c.xp || rule_('challenge_default', 40);
+        insert_('Submissions', { id: nid_('S'), challenge_id: c.id, user_id: uid, attempt: mine.length + 1, status: 'completed', score: score, xp: cxp,
+          note: 'Otomatis dari kuis', submitted_at: now, reviewed_at: now, reviewed_by: 'system' });
+        const r2 = awardXP_(uid, cxp, 'challenge', c.id, 'Tantangan: ' + c.title);
+        if (r2) reward = reward ? Object.assign(r2, { xp: (reward.xp || 0) + r2.xp, leveledUp: reward.leveledUp || r2.leveledUp, badges: (reward.badges || []).concat(r2.badges) }) : r2;
+        done.push(c.title);
+      });
+    }
+    const res = ok_({ score: score, correct: correct, total: total, duration: dur, late: late, xp: gain, review: review, challengesDone: done,
+      left: q.attempts ? Math.max(0, q.attempts - prev.length - 1) : null });
+    res.reward = reward;
+    return res;
+  });
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   18. LEADERBOARD, BADGE, PERPUSTAKAAN
+   ------------------------------------------------------------------------ */
+function periodDays_(period) {
+  const out = [], u = Number(Utilities.formatDate(new Date(), TZ, 'u')), ym = Math.floor(ymd_() / 100);
+  for (let i = 0; i < 40; i++) {
+    const d = ymdShift_(-i);
+    if (period === 'day' && i > 0) break;
+    if (period === 'week' && i >= u) break;
+    if (period === 'month' && Math.floor(d / 100) !== ym) break;
+    out.push(d);
+  }
+  return out;
+}
+function leaderboard_(period) {
+  const vv = vers_(['t_Users', 't_XPLog', 't_Avatars']), key = 'LB_' + period + '_' + ymd_() + '_' + vv.t_Users + '_' + vv.t_Avatars + '_' + (period === 'all' ? '' : vv.t_XPLog);
+  let lb = CacheX.get(key);
+  if (lb) return lb;
+  need_(['Users', 'UserBadges', 'Levels', 'Avatars']);
+  const students = rows_('Users').filter(function (u) { return u.role === 'student' && u.status === 'active'; });
+  const bc = {}; rows_('UserBadges').forEach(function (b) { bc[b.user_id] = (bc[b.user_id] || 0) + 1; });
+  let score = {};
+  if (period === 'all') students.forEach(function (u) { score[u.id] = u.xp || 0; });
+  else { const agg = xpAgg_(); periodDays_(period).forEach(function (d) { const m = agg[d] || {}; Object.keys(m).forEach(function (k) { score[k] = (score[k] || 0) + m[k]; }); }); }
+  lb = students.map(function (u) { const p = pubUser_(u); p.xp = score[u.id] || 0; p.total = u.xp || 0; p.badges = bc[u.id] || 0; p.streak = streakNow_(u); return p; })
+    .sort(function (a, b) { return b.xp - a.xp || b.total - a.total || a.name.localeCompare(b.name); });
+  lb.forEach(function (x, i) { x.rank = i + 1; });
+  CacheX.put(key, lb, 300);
+  return lb;
+}
+route_('lb.get', ALL, function (ctx, d) {
+  const period = ['day', 'week', 'month', 'all'].indexOf(d.period) > -1 ? d.period : 'week';
+  let lb = leaderboard_(period);
+  const cls = str_(d.cls, 30);
+  const classes = Object.keys(lb.reduce(function (m, x) { if (x.class) m[x.class] = 1; return m; }, {})).sort();
+  if (cls) lb = lb.filter(function (x) { return x.class === cls; }).map(function (x, i) { const y = Object.assign({}, x); y.rank = i + 1; return y; });
+  const me = lb.filter(function (x) { return x.id === ctx.user.id; })[0] || null;
+  if (me) { const above = lb[me.rank - 2]; me.gap = above ? above.xp - me.xp : 0; }
+  return ok_({ period: period, list: lb.slice(0, d.limit ? int_(d.limit, 3, 100) : 100), me: me, classes: classes, count: lb.length });
+});
+
+route_('badges.mine', ALL, function (ctx, d) {
+  need_(['Badges', 'UserBadges', 'Progress', 'Submissions', 'Attempts', 'Challenges', 'Users']);
+  const uid = (STAFF.indexOf(ctx.user.role) > -1 && d.userId) ? d.userId : ctx.user.id;
+  const st = statsUser_(uid), have = {};
+  rows_('UserBadges').forEach(function (x) { if (x.user_id === uid) have[x.badge_id] = x; });
+  const list = rows_('Badges').filter(function (b) { return b.active || have[b.id]; }).sort(function (a, b) { return (a.sort || 0) - (b.sort || 0); })
+    .map(function (b) {
+      const p = badgeProgress_(b, st);
+      return { id: b.id, name: b.name, description: b.description, icon: b.icon, tone: b.tone, criteria: b.criteria, manual: b.criteria === 'manual',
+        earned: !!have[b.id], at: have[b.id] ? have[b.id].at : 0, note: have[b.id] ? have[b.id].note : '', cur: p ? p.cur : 0, target: p ? p.target : 0 };
+    });
+  return ok_({ badges: list, stats: st });
+});
+
+route_('library.list', ALL, function (ctx) {
+  need_(['Materials', 'Users', 'Progress', 'Rules']);
+  const done = doneMap_(ctx.user.id);
+  return ok_(rows_('Materials').filter(function (m) { return m.status === 'published' && m.in_library; })
+    .sort(function (a, b) { return (b.updated_at || b.created_at) - (a.updated_at || a.created_at); })
+    .map(function (m) { const o = matLite_(m, done); o.author = (userById_(m.created_by) || {}).name || ''; return o; }));
+});
+/* ---------------------------------------------------------------------------
+   19. DASHBOARD MENTOR
+   ------------------------------------------------------------------------ */
+function students_(all) { return rows_('Users').filter(function (u) { return u.role === 'student' && (all || u.status === 'active'); }); }
+function ymdOf_(ms) { return ms ? ymd_(new Date(ms)) : 0; }
+
+route_('m.dashboard', STAFF, function () {
+  const key = 'MD_' + vers_(['adm']).adm + '_' + ymd_();
+  let out = CacheX.get(key);
+  if (out) return ok_(out);
+  need_(['Users', 'Submissions', 'Attempts', 'Challenges', 'Quizzes', 'Materials', 'Progress', 'Levels']);
+  const now = Date.now(), act = students_(), all = students_(true), agg = xpAgg_();
+  const sIds = {}; act.forEach(function (u) { sIds[u.id] = u; });
+  const pending = rows_('Submissions').filter(function (s) { return s.status === 'submitted' && sIds[s.user_id]; }).sort(function (a, b) { return a.submitted_at - b.submitted_at; });
+  const att30 = rows_('Attempts').filter(function (a) { return a.finished_at > now - 30 * 864e5 && sIds[a.user_id]; });
+  const chRecent = rows_('Challenges').filter(function (c) { return c.status === 'published' && (!c.start_at || c.start_at <= now) && c.created_at > now - 30 * 864e5; });
+  const doneKey = {}; rows_('Submissions').forEach(function (s) { if (s.status === 'completed') doneKey[s.user_id + '|' + s.challenge_id] = 1; });
+  let doneN = 0; chRecent.forEach(function (c) { act.forEach(function (u) { if (doneKey[u.id + '|' + c.id]) doneN++; }); });
+  const expected = chRecent.length * act.length;
+  const series = [];
+  for (let i = 13; i >= 0; i--) { const d = ymdShift_(-i), m = agg[d] || {}; series.push({ d: d, active: Object.keys(m).filter(function (k) { return sIds[k] && m[k] > 0; }).length, xp: Object.keys(m).reduce(function (a, k) { return a + (sIds[k] ? m[k] : 0); }, 0) }); }
+  const lvl = {}; act.forEach(function (u) { const l = levelInfo_(u.xp || 0).level; lvl[l] = (lvl[l] || 0) + 1; });
+  const skillSum = {}; SKILLS.forEach(function (s) { skillSum[s] = 0; });
+  act.forEach(function (u) { const sc = skillScores_(u.id); SKILLS.forEach(function (s) { skillSum[s] += sc[s]; }); });
+  const week = {}; periodDays_('week').concat([ymdShift_(-1), ymdShift_(-2), ymdShift_(-3), ymdShift_(-4), ymdShift_(-5), ymdShift_(-6)]).forEach(function (d) { week[d] = 1; });
+  const xp7 = {}; Object.keys(week).forEach(function (d) { const m = agg[d] || {}; Object.keys(m).forEach(function (k) { xp7[k] = (xp7[k] || 0) + m[k]; }); });
+  const quizAvgBy = {}; rows_('Attempts').forEach(function (a) { if (!sIds[a.user_id]) return; const q = quizAvgBy[a.user_id] = quizAvgBy[a.user_id] || { s: 0, n: 0 }; q.s += a.score; q.n++; });
+  const chMap = {}; rows_('Challenges').forEach(function (c) { chMap[c.id] = c; });
+  const support = [];
+  act.forEach(function (u) {
+    const idle = !u.last_active || u.last_active < ymdShift_(-7);
+    const qa = quizAvgBy[u.id], low = qa && qa.n >= 2 && qa.s / qa.n < 60;
+    if (idle || low) support.push({ id: u.id, name: u.name, class: u.class, reason: idle ? (u.last_active ? 'Tidak aktif lebih dari 7 hari' : 'Belum pernah beraktivitas') : 'Rata-rata kuis ' + Math.round(qa.s / qa.n), last_active: u.last_active });
+  });
+  out = {
+    kpi: {
+      active: act.length, total: all.length, pending: pending.length,
+      quizAvg: att30.length ? Math.round(att30.reduce(function (a, x) { return a + x.score; }, 0) / att30.length) : 0, quizCount: att30.length,
+      completion: expected ? Math.round(doneN / expected * 100) : 0, completionDone: doneN, completionExpected: expected,
+      activeToday: series[series.length - 1].active
+    },
+    series: series,
+    levels: Object.keys(lvl).map(Number).sort(function (a, b) { return a - b; }).map(function (l) { return { level: l, count: lvl[l] }; }),
+    skills: SKILLS.reduce(function (o, s) { o[s] = act.length ? Math.round(skillSum[s] / act.length) : 0; return o; }, {}),
+    pending: pending.slice(0, 6).map(function (s) { const u = sIds[s.user_id], c = chMap[s.challenge_id] || {}; return { id: s.id, student: u.name, class: u.class, challenge: c.title || '-', skill: c.skill || '', at: s.submitted_at, kind: s.file_id ? (String(s.file_mime).split('/')[0]) : s.link ? 'link' : 'text' }; }),
+    topActive: Object.keys(xp7).filter(function (k) { return sIds[k]; }).sort(function (a, b) { return xp7[b] - xp7[a]; }).slice(0, 5)
+      .map(function (k) { return { id: k, name: sIds[k].name, class: sIds[k].class, xp: xp7[k] }; }),
+    support: support.sort(function (a, b) { return (a.last_active || 0) - (b.last_active || 0); }).slice(0, 6)
+  };
+  CacheX.put(key, out, 600);
+  return ok_(out);
+});
+
+function memberRow_(u, ctx) {
+  const done = rows_('Progress').filter(function (p) { return p.user_id === u.id && p.kind === 'material'; }).length;
+  const att = rows_('Attempts').filter(function (a) { return a.user_id === u.id; });
+  const subs = rows_('Submissions').filter(function (s) { return s.user_id === u.id; });
+  const li = levelInfo_(u.xp || 0);
+  return { id: u.id, name: u.name, username: u.username, class: u.class, grade: u.grade, status: u.status, xp: u.xp || 0, level: li.level, levelName: li.name,
+    streak: streakNow_(u), last_active: u.last_active, last_login: u.last_login, materials: done,
+    quizzes: att.length, quizAvg: att.length ? Math.round(att.reduce(function (a, x) { return a + x.score; }, 0) / att.length) : 0,
+    challenges: subs.filter(function (s) { return s.status === 'completed'; }).length, pending: subs.filter(function (s) { return s.status === 'submitted'; }).length,
+    badges: rows_('UserBadges').filter(function (b) { return b.user_id === u.id; }).length };
+}
+route_('m.members', STAFF, function (ctx) {
+  need_(['Users', 'Progress', 'Attempts', 'Submissions', 'UserBadges', 'Levels']);
+  return ok_(students_(true).sort(function (a, b) { return String(a.class).localeCompare(String(b.class)) || a.name.localeCompare(b.name); }).map(function (u) { return memberRow_(u, ctx); }));
+});
+route_('m.member', STAFF, function (ctx, d) {
+  need_(['Users', 'Progress', 'Attempts', 'Submissions', 'UserBadges', 'Badges', 'Quizzes', 'Challenges', 'Materials', 'Levels']);
+  const u = userById_(d.id); if (!u || u.role !== 'student') return fail_('Anggota tidak ditemukan.');
+  const qmap = {}; rows_('Quizzes').forEach(function (q) { qmap[q.id] = q; });
+  const ch = {}; rows_('Challenges').forEach(function (c) { ch[c.id] = c; });
+  const bmap = {}; rows_('Badges').forEach(function (b) { bmap[b.id] = b; });
+  const agg = xpAgg_(), series = [];
+  for (let i = 29; i >= 0; i--) { const dd = ymdShift_(-i); series.push({ d: dd, xp: (agg[dd] && agg[dd][u.id]) || 0 }); }
+  const row = memberRow_(u, ctx); row.wa = u.wa; row.photo = photoOf_(u.id); row.created_at = u.created_at;
+  return ok_({
+    member: row, skills: skillScores_(u.id), series: series,
+    quizzes: rows_('Attempts').filter(function (a) { return a.user_id === u.id; }).sort(function (a, b) { return b.finished_at - a.finished_at; })
+      .map(function (a) { return { quiz: (qmap[a.quiz_id] || {}).title || '-', score: a.score, correct: a.correct, total: a.total, duration: a.duration, xp: a.xp, at: a.finished_at }; }),
+    submissions: subsOf_(u.id).reverse().map(function (s) { return { id: s.id, challenge: (ch[s.challenge_id] || {}).title || '-', status: s.status, score: s.score, xp: s.xp, at: s.submitted_at, feedback: s.feedback }; }),
+    badges: rows_('UserBadges').filter(function (x) { return x.user_id === u.id && bmap[x.badge_id]; }).map(function (x) { const b = bmap[x.badge_id]; return { name: b.name, icon: b.icon, tone: b.tone, at: x.at, note: x.note }; }),
+    xplog: tail_('XPLog', 4000).filter(function (x) { return x.user_id === u.id; }).slice(-40).reverse().map(function (x) { return { amount: x.amount, source: x.source, reason: x.reason, at: x.at }; })
+  });
+});
+
+/* ---------------------------------------------------------------------------
+   20. KELOLA MATERI
+   ------------------------------------------------------------------------ */
+const DIFF = ['Beginner', 'Intermediate', 'Advanced'];
+route_('m.materials', STAFF, function () {
+  need_(['Materials', 'Users', 'Progress', 'Rules']);
+  const cnt = {}; rows_('Progress').forEach(function (p) { if (p.kind === 'material') cnt[p.ref] = (cnt[p.ref] || 0) + 1; });
+  return ok_(rows_('Materials').slice().sort(function (a, b) { return MATERI_KATEGORI.indexOf(a.skill) - MATERI_KATEGORI.indexOf(b.skill) || sortMat_(a, b); })
+    .map(function (m) { const o = matLite_(m, null); o.completions = cnt[m.id] || 0; o.author = (userById_(m.created_by) || {}).name || ''; o.sort = m.sort; return o; }));
+});
+route_('m.material.get', STAFF, function (ctx, d) {
+  const m = byId_('Materials', d.id); if (!m) return fail_('Materi tidak ditemukan.');
+  const o = matLite_(m, null); o.body = m.body; o.sort = m.sort; o.xp = m.xp;
+  return ok_(o);
+});
+route_('m.material.save', STAFF, function (ctx, d) {
+  const title = str_(d.title, 160); if (!title) return fail_('Judul materi wajib diisi.');
+  const skill = MATERI_KATEGORI.indexOf(d.skill) > -1 ? d.skill : '';
+  if (!skill) return fail_('Pilih kategori keterampilan.');
+  const p = { title: title, skill: skill, difficulty: DIFF.indexOf(d.difficulty) > -1 ? d.difficulty : 'Beginner',
+    type: ['text', 'audio', 'video', 'file', 'link'].indexOf(d.type) > -1 ? d.type : 'text', summary: str_(d.summary, 400), body: str_(d.body, 45000),
+    url: d.url ? url_(d.url) : '', in_library: !!d.in_library, status: d.status === 'published' ? 'published' : 'draft',
+    xp: int_(d.xp, 0, 500, 10), sort: int_(d.sort, 0, 9999, 0), updated_at: Date.now() };
+  if (d.file) { const f = saveUpload_(d.file, 'FOLDER_LIBRARY', skill); Object.keys(f).forEach(function (k) { p[k] = f[k]; }); }
+  if (d.removeFile) { p.file_id = ''; p.file_name = ''; p.file_mime = ''; p.file_size = 0; }
+  const res = withLock_(function () {
+    if (d.id) { const m = update_('Materials', d.id, p); if (!m) throw new Error('Materi tidak ditemukan.'); return m; }
+    p.id = nid_('M'); p.created_by = ctx.user.id; p.created_at = Date.now();
+    insert_('Materials', p); return p;
+  });
+  audit_(ctx, d.id ? 'MATERI_UBAH' : 'MATERI_BUAT', res.id, title);
+  return ok_({ id: res.id }, 'Materi disimpan.');
+}, { write: true });
+route_('m.material.delete', STAFF, function (ctx, d) {
+  const m = byId_('Materials', d.id); if (!m) return fail_('Materi tidak ditemukan.');
+  withLock_(function () { remove_('Materials', m.id); });
+  if (m.file_id) { try { DriveApp.getFileById(m.file_id).setTrashed(true); } catch (e) { } }
+  audit_(ctx, 'MATERI_HAPUS', m.id, m.title);
+  return ok_(null, 'Materi dihapus.');
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   21. KELOLA TANTANGAN
+   ------------------------------------------------------------------------ */
+const CH_TYPES = ['daily', 'weekly', 'monthly', 'special'];
+const SUB_TYPES = ['file_or_link', 'text', 'quiz'];
+route_('m.challenges', STAFF, function () {
+  need_(['Challenges', 'Submissions', 'Users', 'Quizzes']);
+  const n = students_().length, st = {};
+  rows_('Submissions').forEach(function (s) { const o = st[s.challenge_id] = st[s.challenge_id] || { sub: {}, done: {}, pending: 0 }; o.sub[s.user_id] = 1; if (s.status === 'completed') o.done[s.user_id] = 1; if (s.status === 'submitted') o.pending++; });
+  return ok_(rows_('Challenges').slice().sort(function (a, b) { return b.created_at - a.created_at; }).map(function (c) {
+    const o = st[c.id] || { sub: {}, done: {}, pending: 0 };
+    return { id: c.id, type: c.type, title: c.title, skill: c.skill, difficulty: c.difficulty, start_at: c.start_at, deadline: c.deadline, xp: c.xp,
+      sub_type: c.sub_type, quiz_id: c.quiz_id, status: c.status, description: c.description, instructions: c.instructions, rubric: rubricOf_(c),
+      submitted: Object.keys(o.sub).length, completed: Object.keys(o.done).length, pending: o.pending, students: n };
+  }));
+});
+route_('m.challenge.save', STAFF, function (ctx, d) {
+  const title = str_(d.title, 160); if (!title) return fail_('Judul tantangan wajib diisi.');
+  const type = CH_TYPES.indexOf(d.type) > -1 ? d.type : 'daily';
+  const sub = SUB_TYPES.indexOf(d.sub_type) > -1 ? d.sub_type : 'file_or_link';
+  if (sub === 'quiz' && !byId_('Quizzes', d.quiz_id)) return fail_('Pilih kuis untuk tantangan bertipe kuis.');
+  const deadline = Number(d.deadline) || 0, start = Number(d.start_at) || 0;
+  if (deadline && start && deadline <= start) return fail_('Batas waktu harus setelah waktu mulai.');
+  let rubric = Array.isArray(d.rubric) ? d.rubric.map(function (r) { return { name: str_(r.name, 60), max: int_(r.max, 1, 100, 25) }; }).filter(function (r) { return r.name; }).slice(0, 8) : [];
+  const p = { type: type, title: title, description: str_(d.description, 400), instructions: str_(d.instructions, 6000), skill: SKILLS.indexOf(d.skill) > -1 ? d.skill : 'Speaking',
+    difficulty: DIFF.indexOf(d.difficulty) > -1 ? d.difficulty : 'Beginner', start_at: start, deadline: deadline, xp: int_(d.xp, 0, 1000, 40),
+    sub_type: sub, quiz_id: sub === 'quiz' ? str_(d.quiz_id, 40) : '', rubric: rubric.length ? JSON.stringify(rubric) : '',
+    status: d.status === 'published' ? 'published' : 'draft', updated_at: Date.now() };
+  const res = withLock_(function () {
+    let prev = null, row;
+    if (d.id) { prev = byId_('Challenges', d.id); if (!prev) throw new Error('Tantangan tidak ditemukan.'); row = update_('Challenges', d.id, p); }
+    else { p.id = nid_('C'); p.created_by = ctx.user.id; p.created_at = Date.now(); insert_('Challenges', p); row = p; }
+    if (p.status === 'published' && (!prev || prev.status !== 'published')) {
+      const label = { daily: 'Daily Challenge', weekly: 'Weekly Mission', monthly: 'Monthly Challenge', special: 'Special Challenge' }[type];
+      notify_(activeIds_('student'), 'challenge_new', label + ' baru', title + (p.xp ? ' · +' + p.xp + ' XP' : ''), '#/challenge/' + row.id);
+    }
+    return row;
+  });
+  audit_(ctx, d.id ? 'TANTANGAN_UBAH' : 'TANTANGAN_BUAT', res.id, title);
+  return ok_({ id: res.id }, p.status === 'published' ? 'Tantangan diterbitkan.' : 'Draf tantangan disimpan.');
+}, { write: true });
+route_('m.challenge.delete', STAFF, function (ctx, d) {
+  const c = byId_('Challenges', d.id); if (!c) return fail_('Tantangan tidak ditemukan.');
+  if (rows_('Submissions').some(function (s) { return s.challenge_id === c.id; })) return fail_('Tantangan ini sudah punya pengumpulan. Ubah statusnya menjadi draf untuk menyembunyikannya.');
+  withLock_(function () { remove_('Challenges', c.id); });
+  audit_(ctx, 'TANTANGAN_HAPUS', c.id, c.title);
+  return ok_(null, 'Tantangan dihapus.');
+}, { write: true });
+route_('m.challenge.participants', STAFF, function (ctx, d) {
+  need_(['Challenges', 'Submissions', 'Users']);
+  const c = byId_('Challenges', d.id); if (!c) return fail_('Tantangan tidak ditemukan.');
+  const last = {}; rows_('Submissions').forEach(function (s) { if (s.challenge_id === c.id && (!last[s.user_id] || s.submitted_at > last[s.user_id].submitted_at)) last[s.user_id] = s; });
+  return ok_(students_().map(function (u) { const s = last[u.id]; return { id: u.id, name: u.name, class: u.class, status: s ? s.status : 'none', score: s ? s.score : 0, submission: s ? s.id : '', at: s ? s.submitted_at : 0 }; })
+    .sort(function (a, b) { return a.name.localeCompare(b.name); }));
+});
+
+/* ---------------------------------------------------------------------------
+   22. BANK SOAL & KUIS
+   ------------------------------------------------------------------------ */
+route_('m.questions', STAFF, function () {
+  need_(['Questions', 'Quizzes']);
+  const used = {}; rows_('Quizzes').forEach(function (q) { String(q.question_ids || '').split(',').forEach(function (id) { if (id) used[id] = (used[id] || 0) + 1; }); });
+  return ok_(rows_('Questions').slice().sort(function (a, b) { return b.created_at - a.created_at; })
+    .map(function (q) { return { id: q.id, text: q.text, options: json_(q.options, []), answer: q.answer, category: q.category, difficulty: q.difficulty, explain: q.explain, used: used[q.id] || 0 }; }));
+});
+function cleanQuestion_(d) {
+  const text = str_(d.text, 1000); if (!text) throw new Error('Teks soal wajib diisi.');
+  const opts = (Array.isArray(d.options) ? d.options : []).map(function (o) { return str_(o, 300); }).filter(String).slice(0, 6);
+  if (opts.length < 2) throw new Error('Soal "' + text.slice(0, 40) + '" butuh minimal 2 pilihan jawaban.');
+  const ans = int_(d.answer, 0, opts.length - 1, -1);
+  if (ans < 0 || ans >= opts.length) throw new Error('Kunci jawaban tidak valid untuk soal "' + text.slice(0, 40) + '".');
+  return { text: text, options: JSON.stringify(opts), answer: ans, category: SKILLS.indexOf(d.category) > -1 ? d.category : 'Grammar',
+    difficulty: DIFF.indexOf(d.difficulty) > -1 ? d.difficulty : 'Beginner', explain: str_(d.explain, 600) };
+}
+route_('m.question.save', STAFF, function (ctx, d) {
+  const p = cleanQuestion_(d);
+  const id = withLock_(function () {
+    if (d.id) { if (!update_('Questions', d.id, p)) throw new Error('Soal tidak ditemukan.'); return d.id; }
+    p.id = nid_('Q'); p.created_by = ctx.user.id; p.created_at = Date.now(); insert_('Questions', p); return p.id;
+  });
+  return ok_({ id: id }, 'Soal disimpan.');
+}, { write: true });
+route_('m.question.delete', STAFF, function (ctx, d) {
+  if (rows_('Quizzes').some(function (q) { return String(q.question_ids).split(',').indexOf(d.id) > -1; })) return fail_('Soal ini dipakai di kuis. Keluarkan dulu dari kuis tersebut.');
+  withLock_(function () { remove_('Questions', d.id); });
+  return ok_(null, 'Soal dihapus.');
+}, { write: true });
+route_('m.questions.import', STAFF, function (ctx, d) {
+  const rows = Array.isArray(d.rows) ? d.rows.slice(0, 300) : [];
+  const ok = [], errors = [];
+  rows.forEach(function (r, i) {
+    try {
+      const L = String(r.answer || '').trim().toUpperCase();
+      const opts = [r.a, r.b, r.c, r.d, r.e].filter(function (x) { return x !== undefined && String(x).trim() !== ''; });
+      const ans = /^[A-F]$/.test(L) ? L.charCodeAt(0) - 65 : int_(r.answer, 0, 5, -1) - 1;
+      ok.push(cleanQuestion_({ text: r.text, options: opts, answer: ans, category: r.category, difficulty: r.difficulty, explain: r.explain }));
+    } catch (e) { errors.push('Baris ' + (i + 2) + ': ' + e.message); }
+  });
+  if (d.dryRun) return ok_({ valid: ok.length, errors: errors });
+  withLock_(function () { insert_('Questions', ok.map(function (q) { q.id = nid_('Q'); q.created_by = ctx.user.id; q.created_at = Date.now(); return q; })); });
+  audit_(ctx, 'SOAL_IMPOR', '-', ok.length + ' soal');
+  return ok_({ valid: ok.length, errors: errors }, ok.length + ' soal diimpor.');
+}, { write: true });
+
+route_('m.quizzes', STAFF, function () {
+  need_(['Quizzes', 'Attempts']);
+  const st = {}; rows_('Attempts').forEach(function (a) { const o = st[a.quiz_id] = st[a.quiz_id] || { n: 0, s: 0, u: {} }; o.n++; o.s += a.score; o.u[a.user_id] = 1; });
+  return ok_(rows_('Quizzes').slice().sort(function (a, b) { return b.created_at - a.created_at; }).map(function (q) {
+    const o = quizLite_(q), s = st[q.id]; o.question_ids = String(q.question_ids || '').split(',').filter(String);
+    o.attemptsCount = s ? s.n : 0; o.avg = s ? Math.round(s.s / s.n) : 0; o.players = s ? Object.keys(s.u).length : 0; return o;
+  }));
+});
+route_('m.quiz.save', STAFF, function (ctx, d) {
+  const title = str_(d.title, 160); if (!title) return fail_('Judul kuis wajib diisi.');
+  const qset = {}; rows_('Questions').forEach(function (q) { qset[q.id] = 1; });
+  const ids = (Array.isArray(d.question_ids) ? d.question_ids : []).filter(function (id) { return qset[id]; }).slice(0, 100);
+  const status = d.status === 'published' ? 'published' : 'draft';
+  if (status === 'published' && !ids.length) return fail_('Tambahkan minimal satu soal sebelum menerbitkan kuis.');
+  const p = { title: title, category: SKILLS.indexOf(d.category) > -1 ? d.category : 'Grammar', description: str_(d.description, 400),
+    time_limit: int_(d.time_limit, 0, 180, 10), attempts: int_(d.attempts, 0, 20, 2), xp: int_(d.xp, 0, 1000, 50), question_ids: ids.join(','), status: status, updated_at: Date.now() };
+  const id = withLock_(function () {
+    if (d.id) { if (!update_('Quizzes', d.id, p)) throw new Error('Kuis tidak ditemukan.'); return d.id; }
+    p.id = nid_('QZ'); p.created_by = ctx.user.id; p.created_at = Date.now(); insert_('Quizzes', p); return p.id;
+  });
+  audit_(ctx, d.id ? 'KUIS_UBAH' : 'KUIS_BUAT', id, title);
+  return ok_({ id: id }, status === 'published' ? 'Kuis diterbitkan.' : 'Draf kuis disimpan.');
+}, { write: true });
+route_('m.quiz.delete', STAFF, function (ctx, d) {
+  if (rows_('Attempts').some(function (a) { return a.quiz_id === d.id; })) return fail_('Kuis ini sudah dikerjakan siswa. Ubah statusnya menjadi draf untuk menyembunyikannya.');
+  if (rows_('Challenges').some(function (c) { return c.quiz_id === d.id; })) return fail_('Kuis ini dipakai sebuah tantangan.');
+  withLock_(function () { remove_('Quizzes', d.id); });
+  return ok_(null, 'Kuis dihapus.');
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   23. PEMERIKSAAN TUGAS
+   ------------------------------------------------------------------------ */
+route_('m.submissions', STAFF, function (ctx, d) {
+  need_(['Submissions', 'Challenges', 'Users']);
+  const ch = {}; rows_('Challenges').forEach(function (c) { ch[c.id] = c; });
+  return ok_(rows_('Submissions').filter(function (s) { return s.reviewed_by !== 'system'; }).slice().sort(function (a, b) { return b.submitted_at - a.submitted_at; }).slice(0, 500).map(function (s) {
+    const u = userById_(s.user_id) || {}, c = ch[s.challenge_id] || {};
+    return { id: s.id, student: u.name || '-', class: u.class || '', user_id: s.user_id, challenge: c.title || '(dihapus)', challenge_id: s.challenge_id, type: c.type || '', skill: c.skill || '',
+      kind: s.file_id ? String(s.file_mime).split('/')[0] : s.link ? 'link' : 'text', status: s.status, score: s.score, attempt: s.attempt, at: s.submitted_at, reviewed_at: s.reviewed_at };
+  }));
+});
+route_('m.submission.get', STAFF, function (ctx, d) {
+  need_(['Submissions', 'Challenges', 'Users']);
+  const s = byId_('Submissions', d.id); if (!s) return fail_('Pengumpulan tidak ditemukan.');
+  const c = byId_('Challenges', s.challenge_id) || {}, u = userById_(s.user_id) || {};
+  return ok_({
+    submission: { id: s.id, attempt: s.attempt, status: s.status, score: s.score, xp: s.xp, feedback: s.feedback, rubric_scores: json_(s.rubric_scores, []),
+      file_name: s.file_name, file_mime: s.file_mime, file_size: s.file_size, has_file: !!s.file_id, link: s.link, text: s.text, note: s.note, consent: s.consent,
+      submitted_at: s.submitted_at, reviewed_at: s.reviewed_at, reviewer: (userById_(s.reviewed_by) || {}).name || '' },
+    student: { id: u.id, name: u.name, class: u.class, level: levelInfo_(u.xp || 0).level, xp: u.xp || 0 },
+    challenge: { id: c.id, title: c.title, type: c.type, skill: c.skill, xp: c.xp, deadline: c.deadline, instructions: c.instructions, rubric: c.id ? rubricOf_(c) : RUBRIK_DEFAULT },
+    history: rows_('Submissions').filter(function (x) { return x.user_id === s.user_id && x.challenge_id === s.challenge_id && x.id !== s.id; })
+      .map(function (x) { return { id: x.id, attempt: x.attempt, status: x.status, score: x.score, feedback: x.feedback, at: x.submitted_at }; })
+  });
+});
+route_('m.submission.review', STAFF, function (ctx, d) {
+  const action = ['save', 'revision', 'complete'].indexOf(d.action) > -1 ? d.action : 'save';
+  const feedback = str_(d.feedback, 3000);
+  if (action === 'revision' && !feedback) return fail_('Tulis catatan revisi untuk siswa.');
+  return withLock_(function () {
+    const s = byId_('Submissions', d.id); if (!s) return fail_('Pengumpulan tidak ditemukan.');
+    const c = byId_('Challenges', s.challenge_id) || { title: '(dihapus)', xp: 0 };
+    const rub = c.id ? rubricOf_(c) : RUBRIK_DEFAULT;
+    const scores = rub.map(function (r, i) { return int_((d.scores || [])[i], 0, r.max, 0); });
+    const maxSum = rub.reduce(function (a, r) { return a + r.max; }, 0) || 100;
+    const score = Math.round(scores.reduce(function (a, b) { return a + b; }, 0) / maxSum * 100);
+    const status = action === 'complete' ? 'completed' : action === 'revision' ? 'revision' : 'reviewed';
+    let xp = 0, reward = null;
+    if (action === 'complete') {
+      const already = rows_('Submissions').some(function (x) { return x.user_id === s.user_id && x.challenge_id === s.challenge_id && x.id !== s.id && x.status === 'completed' && x.xp > 0; });
+      xp = already || s.status === 'completed' ? 0 : int_(d.xp === undefined || d.xp === '' ? c.xp : d.xp, 0, 1000, c.xp || 0);
+    }
+    update_('Submissions', s.id, { status: status, score: score, rubric_scores: JSON.stringify(scores), feedback: feedback, xp: s.status === 'completed' ? s.xp : xp, reviewed_by: ctx.user.id, reviewed_at: Date.now() });
+    if (xp > 0) reward = awardXP_(s.user_id, xp, 'challenge', s.challenge_id, 'Tantangan: ' + c.title, ctx.user.id);
+    else if (action === 'complete') checkBadges_(s.user_id);
+    if (action === 'revision') notify_([s.user_id], 'revision', 'Perlu revisi', '“' + c.title + '”: ' + feedback.slice(0, 120), '#/challenge/' + s.challenge_id);
+    else notify_([s.user_id], 'graded', 'Tugas sudah dinilai', '“' + c.title + '” mendapat nilai ' + score + (xp ? ' · +' + xp + ' XP' : '') + (feedback ? '. Ada feedback dari Pembina.' : '.'), '#/submissions');
+    audit_(ctx, 'TUGAS_' + status.toUpperCase(), s.id, c.title + ' · ' + score);
+    return ok_({ score: score, status: status, xp: xp, newBadges: reward ? reward.badges : [] },
+      action === 'complete' ? 'Penilaian selesai' + (xp ? ', +' + xp + ' XP untuk siswa.' : '.') : action === 'revision' ? 'Permintaan revisi terkirim.' : 'Nilai disimpan.');
+  });
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   24. XP & BADGE MANUAL
+   ------------------------------------------------------------------------ */
+route_('m.xp.adjust', STAFF, function (ctx, d) {
+  const amount = int_(d.amount, -1000, 1000, 0), reason = str_(d.reason, 200);
+  if (!amount) return fail_('Jumlah XP tidak boleh nol.');
+  if (!reason) return fail_('Tulis alasan penyesuaian XP.');
+  const u = userById_(d.userId); if (!u || u.role !== 'student') return fail_('Pilih siswa yang valid.');
+  const r = withLock_(function () {
+    const rw = awardXP_(u.id, amount, 'manual', '', reason, ctx.user.id);
+    notify_([u.id], 'xp', (amount > 0 ? '+' : '') + amount + ' XP dari Pembina', reason, '#/home');
+    if (amount > 0) checkBadges_(u.id);
+    return rw;
+  });
+  audit_(ctx, 'XP_MANUAL', u.username, amount + ' · ' + reason);
+  return ok_({ total: r.total }, 'XP ' + u.name + ' sekarang ' + r.total + '.');
+}, { write: true });
+route_('m.badge.award', STAFF, function (ctx, d) {
+  const u = userById_(d.userId), b = byId_('Badges', d.badgeId);
+  if (!u || u.role !== 'student') return fail_('Pilih siswa yang valid.');
+  if (!b) return fail_('Pilih badge yang valid.');
+  if (rows_('UserBadges').some(function (x) { return x.user_id === u.id && x.badge_id === b.id; })) return fail_(u.name + ' sudah memiliki badge ini.');
+  withLock_(function () {
+    insert_('UserBadges', { id: nid_('UB'), user_id: u.id, badge_id: b.id, note: str_(d.note, 200), by: ctx.user.id, at: Date.now() });
+    notify_([u.id], 'badge', 'Badge baru: ' + b.name, str_(d.note, 200) || b.description, '#/badges');
+  });
+  audit_(ctx, 'BADGE_MANUAL', u.username, b.name);
+  return ok_(null, 'Badge ' + b.name + ' diberikan kepada ' + u.name + '.');
+}, { write: true });
+route_('m.xp.ledger', STAFF, function () {
+  need_(['Users']);
+  return ok_(tail_('XPLog', 3000).filter(function (x) { return x.source === 'manual' || x.source === 'challenge'; }).slice(-80).reverse().map(function (x) {
+    return { at: x.at, student: (userById_(x.user_id) || {}).name || '-', amount: x.amount, source: x.source, reason: x.reason, by: x.by === 'system' ? 'Sistem' : ((userById_(x.by) || {}).name || x.by) };
+  }));
+});
+route_('m.badges', STAFF, function () {
+  need_(['Badges', 'UserBadges']);
+  const cnt = {}; rows_('UserBadges').forEach(function (x) { cnt[x.badge_id] = (cnt[x.badge_id] || 0) + 1; });
+  return ok_(rows_('Badges').slice().sort(function (a, b) { return (a.sort || 0) - (b.sort || 0); }).map(function (b) { const o = Object.assign({}, b); o.holders = cnt[b.id] || 0; return o; }));
+});
+const BADGE_CRITERIA = ['xp', 'streak', 'materials', 'vocab', 'challenges', 'skill_challenges', 'quizzes', 'quiz_perfect', 'manual'];
+route_('m.badge.save', STAFF, function (ctx, d) {
+  const name = str_(d.name, 60); if (!name) return fail_('Nama badge wajib diisi.');
+  const p = { name: name, description: str_(d.description, 200), icon: str_(d.icon, 30) || 'award', tone: ['blue', 'purple', 'gold', 'green', 'orange', 'navy'].indexOf(d.tone) > -1 ? d.tone : 'blue',
+    criteria: BADGE_CRITERIA.indexOf(d.criteria) > -1 ? d.criteria : 'manual', value: int_(d.value, 0, 100000, 1), skill: SKILLS.indexOf(d.skill) > -1 ? d.skill : '',
+    active: d.active !== false, sort: int_(d.sort, 0, 999, 0) };
+  const id = withLock_(function () {
+    if (d.id) { if (!update_('Badges', d.id, p)) throw new Error('Badge tidak ditemukan.'); return d.id; }
+    p.id = nid_('B'); insert_('Badges', p); return p.id;
+  });
+  audit_(ctx, d.id ? 'BADGE_UBAH' : 'BADGE_BUAT', id, name);
+  return ok_({ id: id }, 'Badge disimpan.');
+}, { write: true });
+route_('m.badge.delete', STAFF, function (ctx, d) {
+  if (rows_('UserBadges').some(function (x) { return x.badge_id === d.id; })) return fail_('Badge ini sudah dimiliki siswa. Nonaktifkan saja agar tidak diberikan lagi.');
+  withLock_(function () { remove_('Badges', d.id); });
+  return ok_(null, 'Badge dihapus.');
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   25. PENGUMUMAN & KOSAKATA
+   ------------------------------------------------------------------------ */
+route_('m.announcements', STAFF, function () {
+  return ok_(rows_('Announcements').slice().sort(function (a, b) { return b.created_at - a.created_at; }));
+});
+route_('m.announcement.save', STAFF, function (ctx, d) {
+  const title = str_(d.title, 160); if (!title) return fail_('Judul pengumuman wajib diisi.');
+  const isAdmin = ctx.user.role === 'admin';
+  const prev = d.id ? byId_('Announcements', d.id) : null;
+  const p = { title: title, body: str_(d.body, 4000), type: d.type === 'meeting' ? 'meeting' : 'announcement', event_at: Number(d.event_at) || 0,
+    location: str_(d.location, 120), public: isAdmin ? !!d.public : (prev ? prev.public : false), status: d.status === 'published' ? 'published' : 'draft' };
+  const id = withLock_(function () {
+    let row;
+    if (d.id) { row = update_('Announcements', d.id, p); if (!row) throw new Error('Pengumuman tidak ditemukan.'); }
+    else { p.id = nid_('AN'); p.created_by = ctx.user.id; p.created_at = Date.now(); insert_('Announcements', p); row = p; }
+    if (p.status === 'published' && (!prev || prev.status !== 'published'))
+      notify_(activeIds_('student'), p.type === 'meeting' ? 'meeting' : 'announcement', p.type === 'meeting' ? 'Jadwal pertemuan' : 'Pengumuman', title, '#/home');
+    return row.id;
+  });
+  audit_(ctx, d.id ? 'PENGUMUMAN_UBAH' : 'PENGUMUMAN_BUAT', id, title);
+  return ok_({ id: id }, 'Pengumuman disimpan.');
+}, { write: true });
+route_('m.announcement.delete', STAFF, function (ctx, d) {
+  withLock_(function () { remove_('Announcements', d.id); });
+  audit_(ctx, 'PENGUMUMAN_HAPUS', d.id, '');
+  return ok_(null, 'Pengumuman dihapus.');
+}, { write: true });
+
+route_('m.vocab', STAFF, function () { return ok_({ items: rows_('Vocab'), today: (vocabToday_() || {}).id || '' }); });
+route_('m.vocab.save', STAFF, function (ctx, d) {
+  const word = str_(d.word, 60); if (!word) return fail_('Kata wajib diisi.');
+  const p = { word: word, phonetic: str_(d.phonetic, 60), pos: str_(d.pos, 30), meaning: str_(d.meaning, 300), example: str_(d.example, 300) };
+  const id = withLock_(function () {
+    if (d.id) { if (!update_('Vocab', d.id, p)) throw new Error('Kosakata tidak ditemukan.'); return d.id; }
+    p.id = nid_('V'); insert_('Vocab', p); return p.id;
+  });
+  return ok_({ id: id }, 'Kosakata disimpan.');
+}, { write: true });
+route_('m.vocab.delete', STAFF, function (ctx, d) { withLock_(function () { remove_('Vocab', d.id); }); return ok_(null, 'Kosakata dihapus.'); }, { write: true });
+
+/* ---------------------------------------------------------------------------
+   26. LAPORAN
+   ------------------------------------------------------------------------ */
+route_('m.report', STAFF, function (ctx, d) {
+  need_(['Users', 'Progress', 'Attempts', 'Submissions', 'UserBadges', 'Challenges', 'Levels']);
+  const tab = d.tab || 'members';
+  if (tab === 'members') return ok_(students_(true).map(function (u) { return memberRow_(u, ctx); }));
+  if (tab === 'leaderboard') {
+    const period = ['day', 'week', 'month', 'all'].indexOf(d.period) > -1 ? d.period : 'month';
+    return ok_(leaderboard_(period));
+  }
+  if (tab === 'challenges') {
+    const n = students_().length;
+    return ok_(rows_('Challenges').filter(function (c) { return c.status === 'published'; }).sort(function (a, b) { return b.created_at - a.created_at; }).map(function (c) {
+      const subs = rows_('Submissions').filter(function (s) { return s.challenge_id === c.id; });
+      const done = {}, sent = {}; let sc = 0, scn = 0;
+      subs.forEach(function (s) { sent[s.user_id] = 1; if (s.status === 'completed') { done[s.user_id] = 1; sc += s.score; scn++; } });
+      return { id: c.id, title: c.title, type: c.type, skill: c.skill, deadline: c.deadline, students: n, submitted: Object.keys(sent).length,
+        completed: Object.keys(done).length, rate: n ? Math.round(Object.keys(done).length / n * 100) : 0, avg: scn ? Math.round(sc / scn) : 0 };
+    }));
+  }
+  return fail_('Laporan tidak dikenal.');
+});
+/* ---------------------------------------------------------------------------
+   27. DASHBOARD ADMIN
+   ------------------------------------------------------------------------ */
+route_('a.dashboard', ADMIN, function () {
+  need_(['Users']);
+  const us = rows_('Users'), agg = xpAgg_(), now = Date.now();
+  const by = { admin: 0, mentor: 0, student: 0 }; let active = 0;
+  us.forEach(function (u) { by[u.role] = (by[u.role] || 0) + 1; if (u.status === 'active') active++; });
+  const series = [];
+  for (let i = 6; i >= 0; i--) { const d = ymdShift_(-i), m = agg[d] || {}; series.push({ d: d, active: Object.keys(m).filter(function (k) { return m[k] > 0; }).length }); }
+  return ok_({
+    counts: { total: us.length, admin: by.admin, mentor: by.mentor, student: by.student, active: active, inactive: us.length - active,
+      login7: us.filter(function (u) { return u.last_login > now - 7 * 864e5; }).length, neverLogin: us.filter(function (u) { return !u.last_login; }).length },
+    series: series,
+    audit: tail_('Audit', 12).reverse(),
+    system: { version: APP_VERSION, keepWarm: prop_('KEEP_WARM', 'on'), spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/' + prop_('SPREADSHEET_ID'),
+      driveUrl: 'https://drive.google.com/drive/folders/' + prop_('DRIVE_ROOT_FOLDER_ID'), warm: json_(CacheService.getScriptCache().get('warm_last'), null) }
+  });
+});
+
+/* ---------------------------------------------------------------------------
+   28. MANAJEMEN PENGGUNA (khusus Admin)
+   ------------------------------------------------------------------------ */
+function userAdmin_(u) {
+  return { id: u.id, username: u.username, name: u.name, role: u.role, class: u.class, grade: u.grade, wa: u.wa, status: u.status,
+    xp: u.xp || 0, level: levelInfo_(u.xp || 0).level, must_change: u.must_change, created_at: u.created_at, last_login: u.last_login };
+}
+route_('a.users', ADMIN, function () {
+  need_(['Users', 'Levels']);
+  return ok_(rows_('Users').slice().sort(function (a, b) { return ROLES.indexOf(a.role) - ROLES.indexOf(b.role) || String(a.class).localeCompare(String(b.class)) || a.name.localeCompare(b.name); }).map(userAdmin_));
+});
+function cleanUsername_(v) {
+  const u = str_(v, 30).toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{2,29}$/.test(u)) throw new Error('Username 3–30 karakter: huruf kecil, angka, titik, garis bawah, atau strip.');
+  return u;
+}
+route_('a.user.save', ADMIN, function (ctx, d) {
+  const name = str_(d.name, 80); if (!name) return fail_('Nama lengkap wajib diisi.');
+  const username = cleanUsername_(d.username);
+  const role = ROLES.indexOf(d.role) > -1 ? d.role : 'student';
+  const status = d.status === 'inactive' ? 'inactive' : 'active';
+  const p = { name: name, username: username, role: role, class: role === 'student' ? str_(d.class, 30) : '', grade: role === 'student' ? str_(d.grade, 10) : '', wa: waOf_(d.wa), status: status };
+  let password = '';
+  const res = withLock_(function () {
+    const all = rows_('Users');
+    if (all.some(function (u) { return u.username.toLowerCase() === username && u.id !== d.id; })) throw new Error('Username "' + username + '" sudah dipakai.');
+    if (d.id) {
+      const prev = byId_('Users', d.id); if (!prev) throw new Error('Pengguna tidak ditemukan.');
+      if (prev.id === ctx.user.id && (role !== 'admin' || status !== 'active')) throw new Error('Anda tidak bisa menonaktifkan atau menurunkan peran akun sendiri.');
+      if (prev.role === 'admin' && (role !== 'admin' || status !== 'active') && all.filter(function (u) { return u.role === 'admin' && u.status === 'active'; }).length <= 1)
+        throw new Error('Harus ada minimal satu Admin aktif.');
+      const row = update_('Users', d.id, p);
+      if (prev.role !== role || (prev.status === 'active' && status !== 'active')) revokeAll_(d.id);
+      return row;
+    }
+    const row = { id: nid_('U'), xp: 0, level: 1, streak: 0, last_active: 0, must_change: true, show_photo: true, show_class: true, mascot_on: true, reduce_motion: false, created_at: Date.now(), last_login: 0 };
+    Object.keys(p).forEach(function (k) { row[k] = p[k]; });
+    password = d.password ? String(d.password) : sandiAcak_(10);
+    const k = d.password ? kekuatanSandi_(password) : ''; if (k) throw new Error(k);
+    insert_('Users', row);
+    setSandi_(row.id, password);
+    return row;
+  });
+  audit_(ctx, d.id ? 'AKUN_UBAH' : 'AKUN_BUAT', username, role + ' · ' + status);
+  return ok_({ user: userAdmin_(res), password: password }, d.id ? 'Data pengguna disimpan.' : 'Akun dibuat. Berikan username dan kata sandi awal kepada pengguna.');
+}, { write: true });
+route_('a.user.reset', ADMIN, function (ctx, d) {
+  const u = userById_(d.id); if (!u) return fail_('Pengguna tidak ditemukan.');
+  const pass = sandiAcak_(10);
+  setSandi_(u.id, pass); revokeAll_(u.id);
+  withLock_(function () { update_('Users', u.id, { must_change: true }); });
+  audit_(ctx, 'RESET_SANDI', u.username, '');
+  return ok_({ username: u.username, password: pass }, 'Kata sandi baru dibuat. Pengguna wajib menggantinya saat masuk.');
+}, { write: true });
+route_('a.user.delete', ADMIN, function (ctx, d) {
+  const u = userById_(d.id); if (!u) return fail_('Pengguna tidak ditemukan.');
+  if (u.id === ctx.user.id) return fail_('Anda tidak bisa menghapus akun sendiri.');
+  if (u.role === 'admin' && rows_('Users').filter(function (x) { return x.role === 'admin' && x.status === 'active'; }).length <= 1) return fail_('Harus ada minimal satu Admin aktif.');
+  if (String(d.confirm || '') !== u.username) return fail_('Ketik username "' + u.username + '" untuk konfirmasi.');
+  withLock_(function () { remove_('Users', u.id); remove_('Avatars', u.id); });
+  delProp_('PW_' + u.id); revokeAll_(u.id);
+  audit_(ctx, 'AKUN_HAPUS', u.username, u.role);
+  return ok_(null, 'Akun ' + u.name + ' dihapus. Riwayat aktivitasnya tetap tersimpan di log.');
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   29. PENGATURAN APLIKASI & ATURAN GAMIFIKASI
+   ------------------------------------------------------------------------ */
+route_('a.settings.get', ADMIN, function () { return ok_(settings_()); });
+route_('a.settings.save', ADMIN, function (ctx, d) {
+  const cur = settings_(), changes = {};
+  Object.keys(DEFAULT_SETTINGS).forEach(function (k) {
+    if (!(k in d)) return;
+    let v = d[k] === null || d[k] === undefined ? '' : String(d[k]);
+    if (/^color_/.test(k)) { if (!/^#[0-9a-fA-F]{6}$/.test(v)) throw new Error('Warna harus berformat #RRGGBB.'); v = v.toUpperCase(); }
+    else if (k === 'logo' || k === 'logo_thumb') { if (v && (!/^data:image\/(png|webp|jpeg|svg\+xml);base64,/.test(v) || v.length > 48000)) throw new Error('Logo terlalu besar atau formatnya tidak didukung.'); }
+    else if (k === 'max_upload_mb') v = String(int_(v, 1, 25, 10));
+    else if (k === 'allowed_ext') v = v.toLowerCase().split(/[\s,]+/).filter(function (x) { return /^[a-z0-9]{2,5}$/.test(x); }).join(',');
+    else if (k === 'mascot_enabled') v = v === 'false' ? 'false' : 'true';
+    else if (k === 'advisor_photo') { if (v && (!/^data:image\/(png|webp|jpeg);base64,/.test(v) || v.length > 48000)) throw new Error('Foto Pembina terlalu besar atau formatnya tidak didukung.'); }
+    else if (k === 'hero_slides') v = normSlides_(v);
+    else if (k === 'profile_video') v = normVideo_(v);
+    else if (k === 'video_caption') v = str_(v, 300);
+    else v = v.slice(0, 4000);
+    if (v !== cur[k]) changes[k] = v;
+  });
+  const keys = Object.keys(changes);
+  if (!keys.length) return ok_(publicSettings_(), 'Tidak ada perubahan.');
+  withLock_(function () {
+    const sh = sh_('Settings'), vals = sh.getLastRow() > 1 ? sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues() : [];
+    const at = {}; vals.forEach(function (r, i) { at[r[0]] = i; });
+    keys.forEach(function (k) { if (k in at) vals[at[k]][1] = changes[k]; else vals.push([k, changes[k]]); });
+    sh.getRange(2, 1, vals.length, 2).setNumberFormat('@').setValues(vals);
+    touch_('Settings');
+  });
+  audit_(ctx, 'PENGATURAN', keys.join(', '), '');
+  return ok_(publicSettings_(), 'Pengaturan disimpan.');
+}, { write: true });
+
+/* Unggah foto slide / video profil untuk halaman utama.
+   Berkas disimpan di folder "Halaman Publik" dan dibagikan "siapa saja yang punya tautan" (hanya lihat),
+   karena memang untuk ditampilkan ke pengunjung. Berkas tugas siswa tetap privat di folder lain. */
+const MEDIA_PUBLIK = { slide: { ext: ['jpg', 'jpeg', 'png', 'webp'], mb: 8 }, video: { ext: ['mp4', 'webm', 'mov'], mb: 25 } };
+function pubFolder_() {
+  let f = null;
+  try { if (prop_('FOLDER_PUBLIC')) f = DriveApp.getFolderById(prop_('FOLDER_PUBLIC')); } catch (e) { f = null; }
+  if (!f) {
+    const root = DriveApp.getFolderById(prop_('DRIVE_ROOT_FOLDER_ID')), it = root.getFoldersByName('Halaman Publik');
+    f = it.hasNext() ? it.next() : root.createFolder('Halaman Publik');
+    setProp_('FOLDER_PUBLIC', f.getId());
+  }
+  return f;
+}
+route_('a.media.save', ADMIN, function (ctx, d) {
+  const kind = d.kind === 'video' ? 'video' : 'slide', rule = MEDIA_PUBLIK[kind], file = d.file || {};
+  const name = str_(file.name, 120).replace(/[\\/:*?"<>|]+/g, '_') || kind;
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  if (rule.ext.indexOf(ext) === -1) return fail_('Format .' + ext + ' tidak didukung. Gunakan ' + rule.ext.join(', ') + '.');
+  const b64 = String(file.b64 || '').replace(/^data:[^,]*,/, '');
+  if (!b64) return fail_('Berkas kosong.');
+  if (Math.floor(b64.length * 3 / 4) > rule.mb * 1048576) {
+    return fail_(kind === 'video' ? 'Video lebih dari 25 MB. Unggah ke YouTube atau Google Drive, lalu tempel tautannya.' : 'Foto lebih dari 8 MB.');
+  }
+  const mime = kind === 'video' ? { mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime' }[ext] : (MIME[ext] || 'image/jpeg');
+  const f = pubFolder_().createFile(Utilities.newBlob(Utilities.base64Decode(b64), mime, name));
+  try { f.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); }
+  catch (e) {
+    try { f.setTrashed(true); } catch (x) { }
+    return fail_('Akun Google ini tidak mengizinkan berbagi tautan publik, jadi berkas tidak bisa tampil di halaman utama. ' +
+      (kind === 'video' ? 'Unggah video ke YouTube, lalu tempel tautannya.' : 'Tempel tautan gambar dari layanan lain.'));
+  }
+  const id = f.getId();
+  audit_(ctx, 'MEDIA_PUBLIK', kind, name);
+  return ok_({ id: id, url: kind === 'video' ? 'https://drive.google.com/file/d/' + id + '/view' : 'https://drive.google.com/thumbnail?id=' + id + '&sz=w1600' },
+    kind === 'video' ? 'Video terunggah. Klik Simpan perubahan agar tampil.' : 'Foto terunggah.');
+}, { write: true });
+
+route_('a.rules.get', ADMIN, function () { return ok_({ rules: rows_('Rules'), levels: levels_() }); });
+route_('a.rules.save', ADMIN, function (ctx, d) {
+  const rules = (Array.isArray(d.rules) ? d.rules : []).map(function (r) { return { key: str_(r.key, 40), label: str_(r.label, 80), xp: int_(r.xp, 0, 1000, 0), active: !!r.active }; }).filter(function (r) { return r.key; });
+  const levels = (Array.isArray(d.levels) ? d.levels : []).map(function (l, i) { return { level: i + 1, name: str_(l.name, 40) || ('Level ' + (i + 1)), xp: int_(l.xp, 0, 1000000, 0) }; });
+  if (!levels.length || levels[0].xp !== 0) return fail_('Level 1 harus dimulai dari 0 XP.');
+  for (let i = 1; i < levels.length; i++) if (levels[i].xp <= levels[i - 1].xp) return fail_('XP tiap level harus lebih besar dari level sebelumnya.');
+  withLock_(function () {
+    replaceAll_('Rules', rules); replaceAll_('Levels', levels);
+    // level setiap pengguna dihitung ulang dari XP mereka
+    const L = levels.slice().sort(function (a, b) { return a.xp - b.xp; }), patch = {};
+    rows_('Users').forEach(function (u) { let lv = 1; L.forEach(function (x) { if ((u.xp || 0) >= x.xp) lv = x.level; }); if (lv !== u.level) patch[u.id] = { level: lv }; });
+    updateMany_('Users', patch);
+  });
+  audit_(ctx, 'ATURAN_XP', '-', rules.length + ' aturan · ' + levels.length + ' level');
+  return ok_(null, 'Aturan XP dan level disimpan.');
+}, { write: true });
+
+route_('a.audit', ADMIN, function (ctx, d) {
+  return ok_(tail_('Audit', int_(d.limit, 50, 2000, 500)).reverse());
+});
+route_('a.cache.flush', STAFF, function () {
+  bump_(Object.keys(SCHEMA).map(function (t) { return 't_' + t; }).concat(['adm']));
+  CacheX.del('xpagg');
+  return ok_(null, 'Data disegarkan dari spreadsheet.');
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   30. IMPORT ANGGOTA (gas-migrasi-database): dry-run, idempoten, sumber hanya dibaca
+   ------------------------------------------------------------------------ */
+const ALIAS = {
+  name: ['nama', 'nama lengkap', 'name', 'full name', 'nama siswa', 'nama anggota'],
+  username: ['username', 'user', 'nama pengguna', 'id login'],
+  class: ['kelas', 'class', 'rombel'],
+  grade: ['tingkat', 'grade', 'angkatan'],
+  wa: ['wa', 'whatsapp', 'no wa', 'nomor wa', 'no hp', 'hp', 'telepon', 'nomor whatsapp', 'no. wa', 'no. hp'],
+  role: ['role', 'peran', 'jabatan'],
+  status: ['status']
+};
+function mapHeader_(h) {
+  h = String(h || '').toLowerCase().trim();
+  for (const k in ALIAS) if (ALIAS[k].indexOf(h) > -1) return k;
+  return '';
+}
+function openSource_(idOrUrl) {
+  const m = String(idOrUrl || '').match(/\/d\/([A-Za-z0-9_-]{20,})/);
+  const id = m ? m[1] : String(idOrUrl || '').trim();
+  if (!id) throw new Error('Tempel URL atau ID spreadsheet sumber.');
+  if (id === prop_('SPREADSHEET_ID')) throw new Error('Itu spreadsheet database aplikasi ini. Tempel spreadsheet sumber yang lain.');
+  try { return SpreadsheetApp.openById(id); } catch (e) { throw new Error('Spreadsheet tidak bisa dibuka. Pastikan ID benar dan bisa diakses akun pemilik aplikasi.'); }
+}
+function readSourceRows_(d) {
+  if (d.mode === 'csv') return (Array.isArray(d.rows) ? d.rows : []).slice(0, 1000);
+  const ss = openSource_(d.source);
+  const sh = d.sheetName ? ss.getSheetByName(d.sheetName) : ss.getSheets()[0];
+  if (!sh) throw new Error('Sheet "' + d.sheetName + '" tidak ada di spreadsheet sumber.');
+  const v = sh.getDataRange().getDisplayValues();
+  if (v.length < 2) return [];
+  const h = v[0].map(mapHeader_);
+  if (h.indexOf('name') === -1) throw new Error('Kolom nama tidak ditemukan. Beri judul kolom "Nama" di baris pertama.');
+  return v.slice(1).filter(function (r) { return r.join('') !== ''; }).slice(0, 1000).map(function (r) { const o = {}; h.forEach(function (k, i) { if (k) o[k] = r[i]; }); return o; });
+}
+route_('a.import', ADMIN, function (ctx, d) {
+  const src = readSourceRows_(d), dry = d.dryRun !== false, overwrite = !!d.overwrite;
+  const existing = {}; rows_('Users').forEach(function (u) { existing[u.username.toLowerCase()] = u; });
+  const seen = {}, plan = { insert: [], update: {}, skip: 0 }, warnings = [], preview = [];
+  src.forEach(function (r, i) {
+    const name = str_(r.name, 80);
+    if (!name) { plan.skip++; warnings.push('Baris ' + (i + 2) + ': nama kosong, dilewati.'); return; }
+    const role0 = String(r.role || '').toLowerCase();
+    if (/admin/.test(role0)) { plan.skip++; warnings.push('Baris ' + (i + 2) + ' (' + name + '): akun admin tidak diimpor.'); return; }
+    const role = /pembina|mentor|guru/.test(role0) ? 'mentor' : 'student';
+    let uname = str_(r.username, 30).toLowerCase() || slug_(name);
+    if (!/^[a-z0-9][a-z0-9._-]{2,29}$/.test(uname)) uname = (slug_(name) || 'anggota').slice(0, 24);
+    if (uname.length < 3) uname = (uname + '.ech').slice(0, 30);
+    if (seen[uname]) { plan.skip++; warnings.push('Baris ' + (i + 2) + ' (' + name + '): username "' + uname + '" ganda di sumber, dilewati.'); return; }
+    seen[uname] = 1;
+    const row = { name: name, username: uname, role: role, class: role === 'student' ? str_(r.class, 30) : '', grade: role === 'student' ? str_(r.grade, 10) : '', wa: waOf_(r.wa) };
+    const ex = existing[uname];
+    if (ex) {
+      if (!overwrite) { plan.skip++; return; }
+      const p = {}; ['name', 'class', 'grade', 'wa'].forEach(function (k) { if (row[k] && String(row[k]) !== String(ex[k])) p[k] = row[k]; });
+      if (Object.keys(p).length) plan.update[ex.id] = p; else plan.skip++;
+      return;
+    }
+    plan.insert.push(row);
+    if (preview.length < 15) preview.push(row);
+  });
+  const report = { source: src.length, inserted: plan.insert.length, updated: Object.keys(plan.update).length, skipped: plan.skip };
+  if (dry) return ok_({ dryRun: true, report: report, preview: preview, warnings: warnings.slice(0, 50) });
+  const creds = [];
+  withLock_(function () {
+    const rows = plan.insert.map(function (r) {
+      const o = { id: nid_('U'), xp: 0, level: 1, streak: 0, last_active: 0, must_change: true, show_photo: true, show_class: true, mascot_on: true, reduce_motion: false,
+        status: 'active', created_at: Date.now(), last_login: 0 };
+      Object.keys(r).forEach(function (k) { o[k] = r[k]; });
+      return o;
+    });
+    insert_('Users', rows);
+    updateMany_('Users', plan.update);
+    const props = {};
+    rows.forEach(function (o) {
+      const pass = sandiAcak_(10), salt = Utilities.getUuid();
+      props['PW_' + o.id] = salt + '$' + hashPass_(pass, salt);
+      creds.push({ name: o.name, username: o.username, password: pass, class: o.class, role: o.role });
+    });
+    if (rows.length) setProps_(props);
+  });
+  audit_(ctx, 'IMPOR_ANGGOTA', d.mode === 'csv' ? 'CSV' : 'Spreadsheet', report);
+  return ok_({ dryRun: false, report: report, credentials: creds, warnings: warnings.slice(0, 50) }, report.inserted + ' akun dibuat, ' + report.updated + ' diperbarui.');
+}, { write: true });
+
+/* ---------------------------------------------------------------------------
+   31. PEMICU TERJADWAL & PEMANASAN CACHE
+   ------------------------------------------------------------------------ */
+function cronJam() {
+  try {
+    const now = Date.now(), reminded = json_(prop_('REMINDED'), []);
+    const due = rows_('Challenges').filter(function (c) { return c.status === 'published' && c.deadline > now && c.deadline < now + 24 * 3600e3 && reminded.indexOf(c.id) === -1; });
+    if (due.length) {
+      withLock_(function () {
+        due.forEach(function (c) {
+          const sent = {}; rows_('Submissions').forEach(function (s) { if (s.challenge_id === c.id) sent[s.user_id] = 1; });
+          const ids = activeIds_('student').filter(function (id) { return !sent[id]; });
+          notify_(ids, 'deadline', 'Pengingat deadline', '“' + c.title + '” berakhir ' + Utilities.formatDate(new Date(c.deadline), TZ, 'dd MMM HH:mm') + '.', '#/challenge/' + c.id);
+          reminded.push(c.id);
+        });
+      });
+      setProp_('REMINDED', JSON.stringify(reminded.slice(-200)));
+    }
+    if (Number(Utilities.formatDate(new Date(), TZ, 'H')) === 2) bersihkanData_();
+  } catch (e) { console.error('cronJam: ' + e.message); }
+}
+function bersihkanData_() {
+  // Hapus notifikasi > 60 hari dan penanda pencabutan sesi > 15 hari
+  withLock_(function () {
+    const sh = sh_('Notifications'), n = sh.getLastRow(); if (n < 3) return;
+    const ats = sh.getRange(2, 8, n - 1, 1).getValues(), batas = Date.now() - 60 * 864e5;
+    let k = 0; while (k < ats.length && ats[k][0] instanceof Date && ats[k][0].getTime() < batas) k++;
+    if (k > 0) { sh.deleteRows(2, k); touch_('Notifications'); }
+  });
+  const all = PROPS.getProperties(), batas2 = Date.now() - 15 * 864e5;
+  Object.keys(all).forEach(function (k) { if (/^REV_/.test(k) && Number(all[k]) < batas2) PROPS.deleteProperty(k); });
+}
+function keepWarm() { if (prop_('KEEP_WARM', 'on') === 'off') return; warmCaches_('tick'); }
+function warmCaches_(scope) {
+  const c = CacheService.getScriptCache(), flag = 'warm_' + scope;
+  if (scope !== 'setup' && c.get(flag)) return 'skip';
+  c.put(flag, '1', scope === 'tick' ? 240 : 60);
+  try {
+    need_(['Users', 'Avatars', 'Settings', 'Levels', 'Rules', 'Materials', 'Challenges', 'Quizzes', 'Questions', 'Badges', 'UserBadges', 'Vocab', 'Announcements', 'Progress', 'Attempts', 'Submissions']);
+    xpAgg_();
+    dispatch_('pub.home', {}, null, false);
+    if (scope !== 'pub') { leaderboard_('week'); leaderboard_('all'); }
+    c.put('warm_last', JSON.stringify({ at: Date.now(), scope: scope }), 21600);
+  } catch (e) { console.warn('warm: ' + e.message); }
+  return 'ok';
+}
+
+/* ---------------------------------------------------------------------------
+   32. SETUP — jalankan dari editor. Aman diulang (idempoten).
+   ------------------------------------------------------------------------ */
+function setupAplikasi() {
+  Logger.log('Memulai setup English Club Hub v' + APP_VERSION + ' …');
+  // 1. Folder Drive
+  let root = null;
+  try { if (prop_('DRIVE_ROOT_FOLDER_ID')) root = DriveApp.getFolderById(prop_('DRIVE_ROOT_FOLDER_ID')); } catch (e) { root = null; }
+  if (!root) { root = DriveApp.createFolder('English Club Hub'); Logger.log('✓ Folder Drive dibuat: ' + root.getUrl()); }
+  const sub = function (name, key) {
+    let f = null;
+    try { if (prop_(key)) f = DriveApp.getFolderById(prop_(key)); } catch (e) { f = null; }
+    if (!f) { const it = root.getFoldersByName(name); f = it.hasNext() ? it.next() : root.createFolder(name); }
+    return f;
+  };
+  const fSub = sub('Pengumpulan Tugas', 'FOLDER_SUBMISSIONS'), fLib = sub('Digital Library', 'FOLDER_LIBRARY'),
+    fBrand = sub('Branding', 'FOLDER_BRANDING'), fExp = sub('Ekspor', 'FOLDER_EXPORTS'), fPub = sub('Halaman Publik', 'FOLDER_PUBLIC');
+  // 2. Spreadsheet
+  let ss = null;
+  try { if (prop_('SPREADSHEET_ID')) ss = SpreadsheetApp.openById(prop_('SPREADSHEET_ID')); } catch (e) { ss = null; }
+  if (!ss) {
+    ss = SpreadsheetApp.create('English Club Hub — Database');
+    DriveApp.getFileById(ss.getId()).moveTo(root);
+    Logger.log('✓ Spreadsheet dibuat: ' + ss.getUrl());
+  }
+  ss.setSpreadsheetTimeZone(TZ);
+  setProps_({ SPREADSHEET_ID: ss.getId(), DRIVE_ROOT_FOLDER_ID: root.getId(), FOLDER_SUBMISSIONS: fSub.getId(),
+    FOLDER_LIBRARY: fLib.getId(), FOLDER_BRANDING: fBrand.getId(), FOLDER_EXPORTS: fExp.getId(), FOLDER_PUBLIC: fPub.getId() });
+  _SS = ss;
+  // 3. Sheet & header (kolom baru ditambah di kanan, data lama tidak disentuh)
+  Object.keys(SCHEMA).forEach(function (t) {
+    let sh = ss.getSheetByName(t);
+    if (!sh) sh = ss.insertSheet(t);
+    const cols = COLS[t], w = cols.length;
+    const head = sh.getLastColumn() ? sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String) : [];
+    if (!head.length || head.join('') === '') sh.getRange(1, 1, 1, w).setValues([cols.map(function (c) { return c.k; })]);
+    else {
+      cols.forEach(function (c, i) {
+        if (head[i] === c.k) return;
+        if (head[i] === undefined || head[i] === '') sh.getRange(1, i + 1).setValue(c.k);
+        else throw new Error('Kolom ' + (i + 1) + ' di sheet ' + t + ' berisi "' + head[i] + '", seharusnya "' + c.k + '". Jangan ubah urutan kolom.');
+      });
+    }
+    if (sh.getMaxColumns() < w) sh.insertColumnsAfter(sh.getMaxColumns(), w - sh.getMaxColumns());
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, 1, w).setFontWeight('bold').setBackground('#0A1633').setFontColor('#FFFFFF');
+    const rowsN = Math.max(sh.getMaxRows() - 1, 1);
+    cols.forEach(function (c, i) {
+      const rg = sh.getRange(2, i + 1, rowsN, 1);
+      if (c.t === 's') rg.setNumberFormat('@');
+      else if (c.t === 'd') rg.setNumberFormat('yyyy-mm-dd hh:mm');
+      else if (c.t === 'n') rg.setNumberFormat('0');
+    });
+  });
+  ['Sheet1', 'Lembar1', 'Sheet 1'].forEach(function (n) { const s = ss.getSheetByName(n); if (s && ss.getSheets().length > 1 && s.getLastRow() === 0) ss.deleteSheet(s); });
+  // 4. Data awal (hanya bila tabel kosong)
+  seedData_();
+  // 5. Rahasia & admin pertama
+  secret_();
+  const admins = readSheet_('Users').filter(function (r) { return r[3] === 'admin'; });
+  if (!admins.length) {
+    const pass = sandiAcak_(12), id = nid_('U');
+    insert_('Users', { id: id, username: 'admin', name: 'Administrator', role: 'admin', status: 'active', xp: 0, level: 1, must_change: true,
+      show_photo: true, show_class: true, mascot_on: true, created_at: Date.now() });
+    setSandi_(id, pass);
+    Logger.log('');
+    Logger.log('AKUN ADMIN PERTAMA (catat sekarang, hanya tampil sekali, wajib diganti saat masuk pertama)');
+    Logger.log('   Username   : admin');
+    Logger.log('   Kata sandi : ' + pass);
+    Logger.log('');
+  }
+  // 6. Catatan konfigurasi (Kelas B saja, baca-saja)
+  const cfg = ss.getSheetByName('AppConfig');
+  if (cfg.getLastRow() > 1) cfg.getRange(2, 1, cfg.getLastRow() - 1, 3).clearContent();
+  const rowsCfg = [['APP_VERSION', APP_VERSION, 'Versi backend'], ['SPREADSHEET_ID', ss.getId(), 'Database (spreadsheet ini)'],
+    ['DRIVE_ROOT_FOLDER_ID', root.getId(), 'Folder utama Google Drive'], ['FOLDER_SUBMISSIONS', fSub.getId(), 'Berkas tugas siswa (privat)'],
+    ['FOLDER_LIBRARY', fLib.getId(), 'Berkas Digital Library'], ['FOLDER_BRANDING', fBrand.getId(), 'Logo & identitas'],
+    ['FOLDER_EXPORTS', fExp.getId(), 'Hasil ekspor'], ['FOLDER_PUBLIC', fPub.getId(), 'Foto slide & video profil (dibagikan publik)'], ['TIMEZONE', TZ, 'Zona waktu'], ['SETUP_AT', new Date().toISOString(), 'Setup terakhir'],
+    ['CATATAN', 'Sheet ini hanya catatan.', 'Sumber kebenaran ada di Script Properties. Rahasia tidak pernah ditulis di sini.']];
+  cfg.getRange(2, 1, rowsCfg.length, 3).setValues(rowsCfg);
+  cfg.autoResizeColumns(1, 3);
+  // 7. Pemicu
+  pasangPemicu_();
+  // 8. Segarkan cache & panaskan
+  SpreadsheetApp.flush();
+  bump_(Object.keys(SCHEMA).map(function (t) { return 't_' + t; }).concat(['adm']));
+  CacheX.del('xpagg');
+  Object.keys(_ROWS).forEach(function (k) { delete _ROWS[k]; }); Object.keys(_DIRTY).forEach(function (k) { delete _DIRTY[k]; });
+  warmCaches_('setup');
+  Logger.log('✓ Setup selesai.');
+  Logger.log('   Spreadsheet : ' + ss.getUrl());
+  Logger.log('   Folder Drive: ' + root.getUrl());
+  Logger.log('Langkah berikutnya: Deploy → Penerapan baru → Aplikasi web (Jalankan sebagai: Saya, Akses: Siapa saja).');
+}
+function pasangPemicu_() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (['keepWarm', 'cronJam'].indexOf(t.getHandlerFunction()) > -1) ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('cronJam').timeBased().everyHours(1).create();
+  if (prop_('KEEP_WARM', 'on') !== 'off') ScriptApp.newTrigger('keepWarm').timeBased().everyMinutes(5).create();
+  Logger.log('✓ Pemicu terpasang: cronJam (tiap jam)' + (prop_('KEEP_WARM', 'on') !== 'off' ? ', keepWarm (tiap 5 menit)' : ''));
+}
+
+/* Fungsi editor ---------------------------------------------------------- */
+function resetSandiAdmin() {
+  const a = toObjs_('Users', readSheet_('Users')).filter(function (u) { return u.role === 'admin'; });
+  if (!a.length) { Logger.log('Belum ada admin. Jalankan setupAplikasi().'); return; }
+  const u = a.filter(function (x) { return x.username === 'admin'; })[0] || a[0], pass = sandiAcak_(12);
+  setSandi_(u.id, pass); revokeAll_(u.id);
+  withLock_(function () { update_('Users', u.id, { must_change: true, status: 'active' }); });
+  Logger.log('Kata sandi baru untuk "' + u.username + '": ' + pass + '  (wajib diganti saat masuk)');
+}
+function rotasiSecretSesi() { setProp_('SESSION_SECRET', acak_(64)); Logger.log('✓ SESSION_SECRET dirotasi. Semua pengguna perlu masuk ulang.'); }
+function matikanKeepWarm() { setProp_('KEEP_WARM', 'off'); pasangPemicu_(); Logger.log('keepWarm dimatikan.'); }
+function nyalakanKeepWarm() { setProp_('KEEP_WARM', 'on'); pasangPemicu_(); Logger.log('keepWarm dinyalakan.'); }
+function bersihkanCache() { bump_(Object.keys(SCHEMA).map(function (t) { return 't_' + t; }).concat(['adm'])); CacheX.del('xpagg'); Logger.log('✓ Cache dibersihkan.'); }
+function cekPerforma() {
+  const t0 = Date.now(); warmCaches_('setup');
+  const props = PROPS.getProperties(), size = JSON.stringify(props).length;
+  Logger.log('Pemanasan cache: ' + (Date.now() - t0) + ' ms');
+  Logger.log('Script Properties: ' + Object.keys(props).length + ' kunci, ±' + Math.round(size / 1024) + ' KB dari 500 KB');
+  Logger.log('Pemicu: ' + ScriptApp.getProjectTriggers().map(function (t) { return t.getHandlerFunction(); }).join(', '));
+  Object.keys(SCHEMA).forEach(function (t) { Logger.log('  ' + t + ': ' + Math.max(0, sh_(t).getLastRow() - 1) + ' baris'); });
+}
+/* ---------------------------------------------------------------------------
+   33. DATA AWAL — hanya diisi bila tabelnya masih kosong. Contoh materi,
+   kuis, dan tantangan boleh diubah atau dihapus Pembina kapan saja.
+   ------------------------------------------------------------------------ */
+function seedData_() {
+  const kosong = function (t) { return sh_(t).getLastRow() < 2; };
+  const now = Date.now();
+
+  // Pengaturan: tambahkan kunci yang belum ada
+  const shS = sh_('Settings'), ada = {};
+  if (shS.getLastRow() > 1) shS.getRange(2, 1, shS.getLastRow() - 1, 1).getValues().forEach(function (r) { ada[r[0]] = 1; });
+  const baru = Object.keys(DEFAULT_SETTINGS).filter(function (k) { return !ada[k]; }).map(function (k) { return [k, DEFAULT_SETTINGS[k]]; });
+  if (baru.length) shS.getRange(shS.getLastRow() + 1, 1, baru.length, 2).setNumberFormat('@').setValues(baru);
+
+  if (kosong('Levels')) insert_('Levels', [[1, 'Starter', 0], [2, 'Explorer', 100], [3, 'Speaker', 250], [4, 'Communicator', 450], [5, 'Achiever', 700],
+    [6, 'Debater', 1000], [7, 'Storyteller', 1400], [8, 'Orator', 1900], [9, 'Ambassador', 2500], [10, 'Master', 3200]]
+    .map(function (x) { return { level: x[0], name: x[1], xp: x[2] }; }));
+
+  if (kosong('Rules')) insert_('Rules', [
+    ['material_default', 'XP per materi (bila materi tidak menentukan sendiri)', 10],
+    ['vocab_daily', 'Kosakata harian dipelajari', 5],
+    ['quiz_default', 'XP kuis (dikali persentase skor)', 50],
+    ['quiz_perfect', 'Bonus skor sempurna 100', 10],
+    ['challenge_default', 'XP tantangan (bila tantangan tidak menentukan sendiri)', 40],
+    ['streak_bonus', 'Bonus tiap kelipatan 7 hari streak', 20]
+  ].map(function (x) { return { key: x[0], label: x[1], xp: x[2], active: true }; }));
+
+  if (kosong('Badges')) insert_('Badges', [
+    ['First Step', 'Menyelesaikan materi pertama.', 'flag', 'blue', 'materials', 1, ''],
+    ['Consistent Learner', 'Belajar 7 hari berturut-turut.', 'flame', 'orange', 'streak', 7, ''],
+    ['Vocabulary Master', 'Mempelajari 30 kosakata harian.', 'languages', 'purple', 'vocab', 30, ''],
+    ['Speaking Star', 'Menyelesaikan 5 tantangan speaking.', 'mic', 'gold', 'skill_challenges', 5, 'Speaking'],
+    ['Challenge Champion', 'Menyelesaikan 10 tantangan.', 'trophy', 'gold', 'challenges', 10, ''],
+    ['Quiz Gladiator', 'Menyelesaikan 10 kuis berbeda.', 'target', 'blue', 'quizzes', 10, ''],
+    ['Perfect Score', 'Mendapat skor 100 di sebuah kuis.', 'star', 'gold', 'quiz_perfect', 1, ''],
+    ['Rising Star', 'Mengumpulkan 1.000 XP.', 'zap', 'purple', 'xp', 1000, ''],
+    ['Club Spirit', 'Diberikan Pembina untuk semangat dan kontribusi di klub.', 'award', 'navy', 'manual', 1, '']
+  ].map(function (x, i) { return { id: 'B' + (101 + i), name: x[0], description: x[1], icon: x[2], tone: x[3], criteria: x[4], value: x[5], skill: x[6], active: true, sort: i + 1 }; }));
+
+  if (kosong('Vocab')) insert_('Vocab', [
+    ['serendipity', '/ˌserənˈdɪpəti/', 'noun', 'kebetulan yang menyenangkan', 'Meeting my best friend at the book fair was pure serendipity.'],
+    ['resilient', '/rɪˈzɪliənt/', 'adjective', 'tangguh, cepat bangkit', 'She stayed resilient after losing the first debate round.'],
+    ['eloquent', '/ˈeləkwənt/', 'adjective', 'fasih dan memikat saat berbicara', 'His eloquent speech moved the whole audience.'],
+    ['persuade', '/pəˈsweɪd/', 'verb', 'meyakinkan, membujuk', 'Use clear facts to persuade the judges.'],
+    ['confident', '/ˈkɒnfɪdənt/', 'adjective', 'percaya diri', 'Practice makes you more confident on stage.'],
+    ['curious', '/ˈkjʊəriəs/', 'adjective', 'ingin tahu', 'Curious learners ask better questions.'],
+    ['rehearse', '/rɪˈhɜːs/', 'verb', 'berlatih sebelum tampil', 'We rehearse our drama every Friday afternoon.'],
+    ['fluent', '/ˈfluːənt/', 'adjective', 'lancar', 'Reading every day helps you become fluent.'],
+    ['argument', '/ˈɑːɡjumənt/', 'noun', 'argumen, alasan pendukung', 'Support each argument with a real example.'],
+    ['consequence', '/ˈkɒnsɪkwəns/', 'noun', 'akibat', 'Every choice we make has a consequence.'],
+    ['encourage', '/ɪnˈkʌrɪdʒ/', 'verb', 'menyemangati', 'Good teammates encourage each other.'],
+    ['improve', '/ɪmˈpruːv/', 'verb', 'meningkatkan', 'Listening to podcasts can improve your pronunciation.'],
+    ['opportunity', '/ˌɒpəˈtjuːnəti/', 'noun', 'kesempatan', 'The speech contest is a great opportunity to grow.'],
+    ['achieve', '/əˈtʃiːv/', 'verb', 'meraih, mencapai', 'You can achieve big goals step by step.'],
+    ['essential', '/ɪˈsenʃl/', 'adjective', 'sangat penting', 'Good grammar is essential for clear writing.'],
+    ['summarize', '/ˈsʌməraɪz/', 'verb', 'meringkas', 'Summarize the story in three sentences.'],
+    ['vivid', '/ˈvɪvɪd/', 'adjective', 'hidup dan jelas (gambaran)', 'Use vivid details when you describe a place.'],
+    ['hesitate', '/ˈhezɪteɪt/', 'verb', 'ragu-ragu', 'Don’t hesitate to ask your mentor a question.'],
+    ['accurate', '/ˈækjərət/', 'adjective', 'akurat, tepat', 'Make sure the numbers in your report are accurate.'],
+    ['collaborate', '/kəˈlæbəreɪt/', 'verb', 'bekerja sama', 'We collaborate on the class podcast every month.'],
+    ['perspective', '/pəˈspektɪv/', 'noun', 'sudut pandang', 'Try to see the issue from another perspective.'],
+    ['enthusiastic', '/ɪnˌθjuːziˈæstɪk/', 'adjective', 'antusias', 'The audience was enthusiastic about our performance.'],
+    ['overcome', '/ˌəʊvəˈkʌm/', 'verb', 'mengatasi', 'She overcame her fear of public speaking.'],
+    ['remarkable', '/rɪˈmɑːkəbl/', 'adjective', 'luar biasa', 'It was a remarkable improvement in just one month.'],
+    ['clarify', '/ˈklærəfaɪ/', 'verb', 'memperjelas', 'Could you clarify your last point, please?'],
+    ['diligent', '/ˈdɪlɪdʒənt/', 'adjective', 'rajin, tekun', 'Diligent students review their notes after class.'],
+    ['inspire', '/ɪnˈspaɪə/', 'verb', 'menginspirasi', 'Great stories inspire people to take action.'],
+    ['reliable', '/rɪˈlaɪəbl/', 'adjective', 'dapat diandalkan', 'Use reliable sources for your essay.'],
+    ['milestone', '/ˈmaɪlstəʊn/', 'noun', 'tonggak pencapaian', 'Reaching Level 5 is an important milestone.'],
+    ['brief', '/briːf/', 'adjective', 'singkat', 'Keep your self-introduction brief and clear.']
+  ].map(function (x, i) { return { id: 'V' + (1001 + i), word: x[0], phonetic: x[1], pos: x[2], meaning: x[3], example: x[4] }; }));
+
+  if (kosong('Materials')) {
+    const M = [
+      ['Speaking', 'Beginner', 'Self-Introduction That Sticks', 'Struktur perkenalan diri 60 detik yang mudah diingat pendengar.',
+        '## Struktur 4 langkah\n1. **Greeting** — sapa audiens: “Good morning, everyone.”\n2. **Who you are** — nama, kelas, dan satu hal unik tentang dirimu.\n3. **What you love** — hobi atau minat, beri satu contoh nyata.\n4. **Closing** — tutup dengan harapan: “I hope we can learn together.”\n\n## Contoh\n“Good morning, everyone. My name is Arya and I’m in class XI-A. I’m the kind of person who collects old maps. I love debating because it trains me to think fast. I hope we can learn a lot together this year.”\n\n## Tips\n- Tatap audiens, bukan kertas.\n- Jeda sebentar setelah menyebut nama.\n- Latih 3 kali sambil merekam suaramu.', 10],
+      ['Listening', 'Beginner', 'Listening for Key Words', 'Cara menangkap informasi penting tanpa harus memahami setiap kata.',
+        '## Fokus pada kata kunci\nSaat mendengar, otak tidak perlu menangkap semua kata. Fokuskan pada **nama, angka, waktu, tempat**, dan kata kerja utama.\n\n## Latihan\n1. Baca pertanyaan sebelum mendengar.\n2. Tebak jenis jawaban (angka? nama tempat?).\n3. Tulis kata kunci, bukan kalimat lengkap.\n4. Dengarkan sekali lagi untuk mengecek.\n\n## Kata penanda\n- *First, then, after that, finally* menandai urutan.\n- *However, but* menandai informasi yang berlawanan.\n- *The main reason is* menandai inti alasan.', 10],
+      ['Reading', 'Intermediate', 'Skimming and Scanning', 'Dua teknik membaca cepat untuk teks panjang dan soal ujian.',
+        '## Skimming\nMembaca cepat untuk mendapatkan **gambaran umum**. Baca judul, kalimat pertama tiap paragraf, dan kalimat penutup.\n\n## Scanning\nMencari **informasi spesifik**: angka, nama, tanggal. Gerakkan mata cepat dan berhenti hanya saat menemukan kata yang dicari.\n\n## Kapan dipakai?\n- Soal “What is the passage mainly about?” → skimming.\n- Soal “When did the event happen?” → scanning.\n\n## Latihan singkat\nAmbil satu artikel berita berbahasa Inggris. Dalam 60 detik, tuliskan topik utamanya. Lalu cari dua angka penting di dalamnya.', 15],
+      ['Writing', 'Intermediate', 'Writing a Strong Paragraph', 'Topic sentence, supporting details, dan concluding sentence.',
+        '## Tiga bagian paragraf\n1. **Topic sentence** — gagasan utama dalam satu kalimat.\n2. **Supporting details** — 2–3 alasan atau contoh.\n3. **Concluding sentence** — tegaskan kembali gagasan utama.\n\n## Contoh\n*Joining English Club has made me more confident.* Every week I practice speaking in front of my friends. I also learn new words from the daily challenge. *Because of these small steps, I am no longer afraid to speak English.*\n\n## Kata penghubung\n- Menambah: *also, in addition, moreover*\n- Memberi contoh: *for example, for instance*\n- Menyimpulkan: *therefore, in short, as a result*', 15],
+      ['Vocabulary', 'Beginner', 'Describing Personality', 'Kosakata untuk mendeskripsikan sifat seseorang secara tepat.',
+        '## Sifat positif\n- **outgoing** — mudah bergaul\n- **reliable** — dapat diandalkan\n- **patient** — sabar\n- **curious** — ingin tahu\n- **hard-working** — pekerja keras\n\n## Sifat yang perlu dihaluskan\nGunakan *a bit* atau *sometimes* agar sopan: “He can be **a bit stubborn** sometimes.”\n\n## Latihan\nDeskripsikan sahabatmu dengan tiga kata sifat di atas, masing-masing dengan satu contoh perilaku.', 10],
+      ['Grammar', 'Intermediate', 'Simple Past vs Present Perfect', 'Kapan memakai “I went” dan kapan “I have been”.',
+        '## Simple Past\nUntuk kejadian yang **selesai pada waktu tertentu** di masa lalu.\n- I *visited* Bandung **last week**.\n\n## Present Perfect\nUntuk pengalaman atau kejadian yang **waktunya tidak disebut** atau masih berhubungan dengan sekarang.\n- I *have visited* Bandung **three times**.\n- She *has just finished* her essay.\n\n## Kata penanda\n- Simple past: *yesterday, last year, in 2024, ago*\n- Present perfect: *ever, never, already, yet, just, since, for*\n\n## Cek cepat\n“I ___ (meet) her two days ago.” → *met*\n“I ___ never ___ (try) sushi.” → *have, tried*', 15],
+      ['Pronunciation', 'Beginner', 'The -ed Ending: /t/, /d/, /ɪd/', 'Tiga cara mengucapkan akhiran -ed pada kata kerja bentuk lampau.',
+        '## Aturan sederhana\n1. **/ɪd/** bila kata dasar berakhir bunyi /t/ atau /d/: *wanted, needed*.\n2. **/t/** bila berakhir bunyi tak bersuara (p, k, s, sh, ch, f): *helped, worked, washed*.\n3. **/d/** untuk bunyi lainnya: *played, called, cleaned*.\n\n## Latihan ucapkan\n- I **watched** a movie. (/t/)\n- She **listened** carefully. (/d/)\n- They **decided** to join. (/ɪd/)', 10],
+      ['Idiom', 'Beginner', 'Break the Ice', 'Idiom of the Week: memulai percakapan agar suasana tidak kaku.',
+        '## Arti\n*Break the ice* berarti **mencairkan suasana**, memulai obrolan agar orang merasa nyaman.\n\n## Contoh\n- “Our mentor told a funny story to **break the ice** on the first day.”\n- “Asking about someone’s hobby is an easy way to **break the ice**.”\n\n## Tantangan\nGunakan idiom ini dalam satu kalimat tentang pengalamanmu, lalu ucapkan dengan lantang.', 5]
+    ];
+    insert_('Materials', M.map(function (m, i) {
+      return { id: 'M' + (101 + i), title: m[2], skill: m[0], difficulty: m[1], type: 'text', summary: m[3], body: m[4], url: '', file_id: '', file_name: '', file_mime: '',
+        file_size: 0, in_library: true, status: 'published', xp: m[5], sort: i + 1, created_by: 'system', created_at: now - (8 - i) * 60000, updated_at: now };
+    }));
+  }
+
+  if (kosong('Questions') && kosong('Quizzes')) {
+    const Q = [
+      ['I ___ to Bandung last week.', ['go', 'went', 'have gone', 'going'], 1, 'Grammar', '“Last week” menunjukkan waktu lampau yang jelas → simple past.'],
+      ['She has ___ finished her homework.', ['yet', 'ago', 'just', 'last'], 2, 'Grammar', '“Just” dipakai dengan present perfect untuk kejadian yang baru saja selesai.'],
+      ['Have you ___ been to Bali?', ['ever', 'ago', 'yesterday', 'since'], 0, 'Grammar', '“Ever” dipakai untuk menanyakan pengalaman.'],
+      ['They ___ in this school since 2024.', ['study', 'studied', 'have studied', 'are study'], 2, 'Grammar', '“Since 2024” → kejadian berlanjut sampai sekarang → present perfect.'],
+      ['Which word means “sangat penting”?', ['brief', 'essential', 'curious', 'vivid'], 1, 'Vocabulary', 'Essential = sangat penting.'],
+      ['A person who never gives up is ___.', ['resilient', 'hesitant', 'brief', 'accurate'], 0, 'Vocabulary', 'Resilient = tangguh, cepat bangkit.'],
+      ['“Break the ice” means …', ['to make people feel comfortable', 'to break something', 'to feel very cold', 'to stop talking'], 0, 'Vocabulary', 'Idiom ini berarti mencairkan suasana.'],
+      ['The -ed in “wanted” is pronounced …', ['/t/', '/d/', '/ɪd/', 'silent'], 2, 'Grammar', 'Kata dasar berakhir bunyi /t/ → /ɪd/.'],
+      ['Choose the correct sentence.', ['He don’t like coffee.', 'He doesn’t likes coffee.', 'He doesn’t like coffee.', 'He not like coffee.'], 2, 'Grammar', 'Subjek he/she/it memakai “doesn’t” + kata kerja dasar.'],
+      ['“Could you ___ your last point?” (memperjelas)', ['clarify', 'inspire', 'rehearse', 'achieve'], 0, 'Vocabulary', 'Clarify = memperjelas.']
+    ];
+    const ids = Q.map(function (q, i) { return 'Q' + (1001 + i); });
+    insert_('Questions', Q.map(function (q, i) {
+      return { id: ids[i], text: q[0], options: JSON.stringify(q[1]), answer: q[2], category: q[3], difficulty: 'Beginner', explain: q[4], created_by: 'system', created_at: now };
+    }));
+    insert_('Quizzes', { id: 'QZ101', title: 'Grammar & Vocabulary Warm-up', category: 'Grammar', description: '10 soal pemanasan tentang tenses dan kosakata dasar.',
+      time_limit: 10, attempts: 3, xp: 50, question_ids: ids.join(','), status: 'published', created_by: 'system', created_at: now, updated_at: now });
+  }
+
+  if (kosong('Challenges')) {
+    const endOf = function (days) { const d = new Date(now + days * 864e5); return new Date(Utilities.formatDate(d, TZ, "yyyy-MM-dd'T'23:59:00XXX")).getTime(); };
+    insert_('Challenges', [
+      { id: 'C101', type: 'daily', title: '60-Second Self-Introduction', description: 'Rekam perkenalan dirimu dalam 60 detik.', skill: 'Speaking', difficulty: 'Beginner',
+        instructions: 'Rekam suaramu memperkenalkan diri dalam bahasa Inggris selama kurang lebih 60 detik.\n\nGunakan struktur dari materi “Self-Introduction That Sticks”: greeting, who you are, what you love, closing.\n\nKirim rekaman langsung dari aplikasi, unggah berkas audio, atau tempel tautan Google Drive.',
+        start_at: now, deadline: endOf(1), xp: 40, sub_type: 'file_or_link', quiz_id: '', rubric: '', status: 'published', created_by: 'system', created_at: now, updated_at: now },
+      { id: 'C102', type: 'weekly', title: 'Describe Your Favorite Place', description: 'Tulis satu paragraf deskriptif (80–120 kata).', skill: 'Writing', difficulty: 'Intermediate',
+        instructions: 'Tulis satu paragraf tentang tempat favoritmu.\n\n- Gunakan topic sentence, 2–3 supporting details, dan concluding sentence.\n- Pakai minimal dua kata dari Vocabulary of the Day.\n- Panjang 80–120 kata.',
+        start_at: now, deadline: endOf(7), xp: 75, sub_type: 'text', quiz_id: '',
+        rubric: JSON.stringify([{ name: 'Struktur paragraf', max: 30 }, { name: 'Kosakata', max: 25 }, { name: 'Tata bahasa', max: 25 }, { name: 'Kreativitas', max: 20 }]),
+        status: 'published', created_by: 'system', created_at: now, updated_at: now },
+      { id: 'C103', type: 'special', title: 'Grammar Warm-up Challenge', description: 'Selesaikan kuis pemanasan dengan skor minimal 60.', skill: 'Grammar', difficulty: 'Beginner',
+        instructions: 'Kerjakan kuis “Grammar & Vocabulary Warm-up” di Quiz Arena. Tantangan selesai otomatis bila skormu 60 atau lebih.',
+        start_at: now, deadline: endOf(14), xp: 50, sub_type: 'quiz', quiz_id: 'QZ101', rubric: '', status: 'published', created_by: 'system', created_at: now, updated_at: now }
+    ]);
+  }
+
+  if (kosong('Announcements')) insert_('Announcements', {
+    id: 'AN101', title: 'English Club Hub resmi dibuka', type: 'announcement', status: 'published', public: true, location: '', event_at: 0,
+    body: 'Mulai sekarang materi, tantangan, kuis, dan perkembangan belajar anggota English Club ada di satu tempat. Akun anggota dibuat oleh Admin.',
+    created_by: 'system', created_at: now });
+  Logger.log('✓ Data awal diperiksa.');
+}
